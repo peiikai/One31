@@ -1,3 +1,26 @@
+// gdi.cpp: our own GDI. It draws everything that programs draw, into plain pictures in memory, and keeps the
+// objects that programs create for it: pens, brushes, fonts, bitmaps, regions, palettes, device contexts.
+//
+// It does not know the Mac's screen. Every top level window has a picture (Surf) of its own, the desktop
+// another one; user.cpp decides which one a DC draws into and mac.mm shows them.
+//
+// The order of the file:
+//   regions           rectangles and how to combine them
+//   objects           handles, pictures shared with a program (WinG), selecting
+//   mapping           logical coordinates to dots
+//   painting          brushes, clipping, masks, lines, ovals, polygons
+//   pictures          copying, stretching, DIBs
+//   fonts, start      choice of a font, drawing text, gdiInit()
+//   the functions     what programs call, by subject; below them metafiles and WinG
+//
+// API(GDI, Name, "wwl") defines a function that programs import. The letters are its arguments, w for a word
+// and l or p for a long or a pointer; a[i] is argument i, a.s(i) the same as a signed word. Results of two
+// words are one u32 with the first in the low half. A pointer that may be null is tested with HI(a[i]).
+//
+// Before changing anything read the rules at the top of gdi.h. Which dots are painted was compared with
+// Microsoft's GDI (tools/probe), so odd roundings and exceptions are usually meant. A new function that only
+// reads or changes settings can be added to pixelFree() in kernel.cpp, which keeps WinG programs fast.
+
 #include <fstream>
 #include "gdi.h"
 #include <fstream>
@@ -5,8 +28,15 @@
 #include <functional>
 #include "shapes.h"
 
-// ---- regions: rectangles in bands from top to bottom, from left to right in a band
+// ---- Regions
+
+// A region is a list of rectangles in bands from top to bottom, and from left to right in a band. All
+// rectangles of a band have the same top and bottom. Bands that lie on each other and have the same columns
+// are one, so that equal regions have equal lists; EqualRgn relies on it.
+//
+// combine: op is RGN_AND (1), RGN_OR (2), RGN_XOR (3) or RGN_DIFF (4, a without b).
 Rgn combine(const Rgn &a, const Rgn &b, int op) {
+    // the simple cases, which are most of them
     if (op == 1 && (a.empty() || b.empty())) return {};
     if (op == 4 && (a.empty() || b.empty() || isect(a.box(), b.box()).empty())) return a;
     if (op == 2 || op == 3) {
@@ -14,6 +44,7 @@ Rgn combine(const Rgn &a, const Rgn &b, int op) {
         if (b.empty()) return a;
     }
     if (op == 1 && a.v.size() == 1 && b.v.size() == 1) return Rgn(isect(a.v[0], b.v[0]));
+    // Cut both at every top and bottom that occurs. Between two of these lines nothing changes.
     vector<int> ys;
     for (auto &r : a.v) {
         ys.push_back(r.t);
@@ -25,11 +56,14 @@ Rgn combine(const Rgn &a, const Rgn &b, int op) {
     }
     std::sort(ys.begin(), ys.end());
     ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    // prev, prevN: where the last band begins in the result, and how many rectangles it has
     Rgn o;
     size_t prev = 0, prevN = 0;
     vector<std::pair<int, int>> e;
     for (size_t i = 0; i + 1 < ys.size(); i++) {
         int y = ys[i], y2 = ys[i + 1];
+        // The left and right edges in this band. a counts in steps of 1, b in steps of 256, so that one sum
+        // tells how many rectangles of each cover a place.
         e.clear();
         for (auto &r : a.v)
             if (r.t <= y && r.b > y) {
@@ -41,6 +75,7 @@ Rgn combine(const Rgn &a, const Rgn &b, int op) {
                 e.push_back({r.l, 256});
                 e.push_back({r.r, -256});
             }
+        // Walk from left to right and write a rectangle wherever the condition holds.
         std::sort(e.begin(), e.end());
         size_t start = o.v.size();
         int s = 0, x0 = 0;
@@ -54,6 +89,7 @@ Rgn combine(const Rgn &a, const Rgn &b, int op) {
             if (!n && in) o.v.push_back({x0, y, x, y2});
             in = n;
         }
+        // The same columns as the band directly above: make that one taller instead.
         size_t n = o.v.size() - start;
         bool m = n && n == prevN && o.v[prev].b == y;
         for (size_t k = 0; m && k < n; k++)
@@ -69,11 +105,18 @@ Rgn combine(const Rgn &a, const Rgn &b, int op) {
     return o;
 }
 
-// ---- objects
+// ---- Objects
+
+// All objects and DCs by handle. Handles go up in steps of 4 from 100h and are shared by both lists, so a
+// number is never an object and a DC at the same time.
 static std::map<u16, OP> objs;
 static std::map<u16, DC *> dcs;
 static u16 nextH = 0x100;
+
+// the handles of the stock objects, by the numbers of GetStockObject
 static u16 stock[20];
+
+// the picture of the desktop
 std::shared_ptr<Surf> screenSurf;
 
 static u16 freshH() {
@@ -84,23 +127,35 @@ static u16 freshH() {
     return nextH;
 }
 
-// WinG: the program's 8 bit memory and our 32 bit surface are brought together before and after each function
+// Pictures shared with a program (WinG and the DIB driver). The program writes 8 bit dots into its memory at
+// any time, without telling us, and our drawing works on 32 bit dots. So both are brought together around
+// each call:
+//   dibPull     before: obj() and dcOf() call it for every picture that a function gets. Lines that
+//               the program has changed are turned into 32 bits.
+//   dibFlush    after: invoke() in kernel.cpp calls it. Dots that we have changed go back as 8 bits.
+// Both compare with copies from the last time (Dib::idx and sh), because most lines stay as they are.
 Dib::~Dib() {
     if (mem) gfree(mem);
 }
 
+// the ones that were pulled during this call
 static vector<std::shared_ptr<Surf>> dibs;
 
+// Where the dots are in the memory of the guest. 0: the program has freed it.
 static u32 dibBase(Dib &d) {
     if (d.mem) return baseOf(HI(glock(d.mem)));
     return limitOf(HI(d.bits)) ? baseOf(HI(d.bits)) + LO(d.bits) : 0;
-} // 0: the program has freed it
+}
 
+// at the end of this file
 static void dibPalette(Surf &s);
 
+// Reads the color table of the DIB driver again. True if it has changed. WinG has a function to set it
+// instead.
 static bool dibTableNew(Dib &d) {
     bool ch = false;
     if (!d.hdr) return false;
+    // The table follows the 40 bytes of the header: blue, green, red, 0.
     const u8 *q = c.lin(baseOf(HI(d.hdr)) + LO(d.hdr) + 40, d.cols * 4);
     for (int i = 0; i < d.cols; i++) {
         u32 v = q[i * 4] | q[i * 4 + 1] << 8 | q[i * 4 + 2] << 16;
@@ -110,12 +165,14 @@ static bool dibTableNew(Dib &d) {
     return ch;
 }
 
+// line y of the picture, counted from the top
 static u8 *dibRow(Surf &s, u32 base, int y) {
     Dib &d = *s.dib;
     return &c.mem[base + (u32)(d.down ? y : s.h - 1 - y) * d.pitch];
 }
 
 static void dibPull(const std::shared_ptr<Surf> &p) {
+    // noPixels: the function will not look at any dot
     if (noPixels) return;
     Surf &s = *p;
     Dib &d = *s.dib;
@@ -124,6 +181,7 @@ static void dibPull(const std::shared_ptr<Surf> &p) {
     u32 base = dibBase(d);
     if (!base) return;
     dibs.push_back(p);
+    // new colors change every dot, also in lines the program did not touch
     if (dibTableNew(d)) dibPalette(s);
     for (int y = 0; y < s.h; y++) {
         u8 *m = dibRow(s, base, y), *i = &d.idx[(size_t)y * s.w];
@@ -134,6 +192,7 @@ static void dibPull(const std::shared_ptr<Surf> &p) {
     }
 }
 
+// The entry of the color table that is nearest to p. Green counts most, then red, then blue.
 static u8 dibNear(Dib &d, u32 p) {
     auto it = d.near.find(p);
     if (it != d.near.end()) return it->second;
@@ -160,6 +219,9 @@ void dibFlush() {
         s.dirty = false;
         u32 base = dibBase(d);
         if (!base) continue;
+        // Only dots that differ from the copy were drawn by us. The program's other dots are left alone,
+        // since two entries with the same color would otherwise be mixed up. Our dot then takes the color
+        // that the table really has.
         for (int y = 0; y < s.h; y++) {
             u32 *o = s.row(y), *k = &d.sh[(size_t)y * s.w];
             if (!memcmp(o, k, s.w * 4)) continue;
@@ -174,6 +236,7 @@ void dibFlush() {
     dibs.clear();
 }
 
+// The functions from here to selectObj are explained in gdi.h.
 OP obj(u16 h, int t) {
     auto it = objs.find(h);
     if (it == objs.end() || (t && it->second->type != t)) return nullptr;
@@ -190,6 +253,7 @@ u16 addObj(OP o) {
 DC *dcOf(u16 h) {
     auto it = dcs.find(h);
     if (it == dcs.end()) return nullptr;
+    // A window may have moved since the last call.
     if (it->second->hwnd || it->second->kind) userDc(it->second);
     if (it->second->s && it->second->s->dib) dibPull(it->second->s);
     return it->second;
@@ -199,6 +263,7 @@ u16 stockObj(int i) {
     return i >= 0 && i < 20 ? stock[i] : 0;
 }
 
+// Puts a pen, a brush or a font into a DC.
 static void setObj(DC *d, u16 h, OP o) {
     switch (o->type) {
     case OPen:
@@ -216,6 +281,7 @@ static void setObj(DC *d, u16 h, OP o) {
     }
 }
 
+// A new DC has the black pen, the white brush, the system font and the default palette.
 u16 newDC() {
     DC *d = new DC;
     d->h = freshH();
@@ -255,6 +321,7 @@ u16 makePen(int style, int w, u32 color) {
     return addObj(o);
 }
 
+// in metafile.h
 static void metaForget(u16 h);
 
 void deleteObj(u16 h) {
@@ -275,6 +342,7 @@ u16 selectObj(u16 hdc, u16 h) {
         break;
     case OBrush:
         old = d->hbrush;
+        // A pattern keeps the origin it had when its brush was selected, until another one is.
         if (d->brush != o) {
             d->sbx = d->bx;
             d->sby = d->by;
@@ -285,6 +353,7 @@ u16 selectObj(u16 hdc, u16 h) {
         old = d->hfont;
         setObj(d, h, o);
         break;
+    // Only a memory DC takes a bitmap; from then on it draws into it.
     case OBitmap:
         if (!d->mem) return 0;
         old = d->hbitmap;
@@ -293,6 +362,7 @@ u16 selectObj(u16 hdc, u16 h) {
         d->s = o->bmp;
         d->vis = Rgn(Rc{0, 0, o->bmp->w, o->bmp->h});
         break;
+    // Selecting a region means clipping with it. The DC gets a copy.
     case ORgn:
         d->clip = o->rgn;
         d->clipped = true;
@@ -302,7 +372,9 @@ u16 selectObj(u16 hdc, u16 h) {
     return old;
 }
 
-// ---- mapping
+// ---- Mapping
+
+// v * num / den, rounded, a half away from zero. 0 instead of a division by zero.
 static int scale(int v, int num, int den) {
     s64 p = (s64)v * num;
     if (!den) return 0;
@@ -323,6 +395,8 @@ void dp2lp(DC *d, int &x, int &y) {
     y = scale(y - d->voy, d->wey, d->vey) + d->woy;
 }
 
+// Lengths: d for device, l for logical, w across, h down. dw: a logical width in dots; lh: a height in dots
+// as a logical one. Never negative.
 static int dw(DC *d, int v) {
     return abs(scale(v, d->vex, d->wex));
 }
@@ -339,6 +413,7 @@ static int lh(DC *d, int v) {
     return abs(scale(v, d->wey, d->vey));
 }
 
+// A logical rectangle in device units. The corners are put in order, as an axis can be reversed.
 static Rc devRc(DC *d, int l, int t, int r, int b) {
     lp2dp(d, l, t);
     lp2dp(d, r, b);
@@ -347,6 +422,7 @@ static Rc devRc(DC *d, int l, int t, int r, int b) {
     return {l, t, r, b};
 }
 
+// A RECT in the program's memory: four signed words, left, top, right, bottom.
 Rc getRc(FP p) {
     return {(s16)r16(p), (s16)r16(p + 2), (s16)r16(p + 4), (s16)r16(p + 6)};
 }
@@ -358,8 +434,11 @@ void putRc(FP p, const Rc &r) {
     w16(p + 6, r.b);
 }
 
-// ---- painting
+// ---- Painting
+
 u32 pix(DC *d, u32 cr) {
+    // The top byte of a COLORREF: 0 a color, 1 an index into the palette, 2 a color to be looked up in the
+    // palette. Our screen has all colors, so 2 is the same as 0.
     int k = cr >> 24;
     u32 p;
     if (k == 1) {
@@ -371,6 +450,8 @@ u32 pix(DC *d, u32 cr) {
     return p;
 }
 
+// Brightness, 0 to 255. bw: black or white, whichever is nearer. pixS: like pix(), but fit for the DC's
+// picture.
 static int lum(u32 p) {
     return ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 151 + (p & 255) * 28) >> 8;
 }
@@ -384,6 +465,9 @@ static u32 pixS(DC *d, u32 cr) {
     return d->s && d->s->mono ? bw(p) : p;
 }
 
+// A brush ready for painting: a color or a pattern of w x h dots that repeats. x, y are surface dots; ox, oy
+// is where the pattern begins. none: paints nothing. holes: hatched and transparent, the dots between the
+// lines stay as they are.
 struct Paint {
     bool none = false, solid = true, holes = false;
     u32 c = 0;
@@ -392,6 +476,7 @@ struct Paint {
     vector<u8> hole;
 
     u32 at(int x, int y) const {
+        // % can be negative left of the origin, hence twice
         return solid ? c : pat[(((y - oy) % h + h) % h) * w + ((x - ox) % w + w) % w];
     }
 
@@ -406,9 +491,11 @@ static Paint paintOf(DC *d, OP b) {
         p.none = true;
         return p;
     }
+    // the origin of the pattern, on the surface; see sbx in gdi.h
     p.ox = d->ox + (b == d->brush ? d->sbx : d->bx);
     p.oy = d->oy + (b == d->brush ? d->sby : d->by);
     bool mono = d->s && d->s->mono;
+    // Solid. In a monochrome picture shades become a pattern of 4 x 4 dots with 16 thresholds.
     if (b->style == 0) {
         p.c = pix(d, b->color);
         if (mono) {
@@ -423,6 +510,7 @@ static Paint paintOf(DC *d, OP b) {
         }
         return p;
     }
+    // Hatched: 0 horizontal, 1 vertical, 2 and 3 diagonal, 4 cross, 5 diagonal cross.
     if (b->style == 2) {
         p.solid = false;
         u32 c = pixS(d, b->color), k = pixS(d, d->bk);
@@ -443,6 +531,7 @@ static Paint paintOf(DC *d, OP b) {
             }
         return p;
     }
+    // Pattern. The two values of a monochrome bitmap stand for the DC's colors: 0 text, 1 background.
     if (b->bmp) {
         p.solid = false;
         p.w = b->bmp->w;
@@ -457,6 +546,9 @@ static Paint paintOf(DC *d, OP b) {
     return p;
 }
 
+// The raster operations with three operands: P pattern, S source, D what is there. r is the third byte of the
+// code, CCh in 00CC0020h. It is a truth table: bit P*4 + S*2 + D is the result for these three bits. The
+// usual ones are done directly.
 static inline u32 rop3(u8 r, u32 P, u32 S, u32 D) {
     switch (r) {
     case 0xcc: return S;
@@ -482,6 +574,7 @@ static inline u32 rop3(u8 r, u32 P, u32 S, u32 D) {
     return o & 0xffffff;
 }
 
+// The same for pens and brushes, without a source. r is the value for SetROP2, 1 to 16: a truth table plus 1.
 static inline u32 rop2(int r, u32 P, u32 D) {
     if (r == 13) return P;
     int k = r - 1;
@@ -493,6 +586,7 @@ static inline u32 rop2(int r, u32 P, u32 D) {
     return o & 0xffffff;
 }
 
+// All that may be painted, on the surface: visible part and clip region, never more than the picture has.
 static Rgn clipOf(DC *d) {
     if (!d->s || d->info) return {};
     Rgn r = d->vis;
@@ -508,6 +602,8 @@ static Rgn clipOf(DC *d) {
     return r;
 }
 
+// Calls f for the visible parts of r (device units). f gets rectangles on the surface. Marks the picture as
+// changed.
 template <class F> static void each(DC *d, Rc r, F f) {
     r = r.off(d->ox, d->oy);
     d->s->dirty = true;
@@ -515,11 +611,12 @@ template <class F> static void each(DC *d, Rc r, F f) {
         q = isect(q, r);
         if (!q.empty()) f(q);
     }
-} // f gets rectangles on the surface
+}
 
 void fillBrush(DC *d, Rc r, OP b, u8 rop) {
     if (!d->s || r.empty()) return;
     Paint p = paintOf(d, b);
+    // Does the operation depend on the pattern at all? Its half of the table must differ from the other.
     bool needP = (rop >> 4) != (rop & 15);
     if (needP && p.none) return;
     each(d, r, [&](Rc q) {
@@ -536,6 +633,7 @@ void fillBrush(DC *d, Rc r, OP b, u8 rop) {
     });
 }
 
+// solid, whatever brush the DC has
 void fillRect(DC *d, Rc r, u32 color) {
     static OP b = std::make_shared<Obj>(OBrush);
     b->color = color;
@@ -553,6 +651,8 @@ void invert(DC *d, Rc r) {
     fillBrush(d, r, nullptr, 0x55);
 }
 
+// The dots of a shape, in device units. A shape is first collected here and then painted once: with rop2 a
+// dot that is painted twice would be wrong. b: the area covered, m: one byte per dot.
 struct Mask {
     Rc b;
     vector<u8> m;
@@ -571,6 +671,7 @@ static void paintMask(DC *d, const Mask &m, const Paint &p, int rop) {
     each(d, m.b, [&](Rc q) {
         for (int y = q.t; y < q.b; y++) {
             u32 *o = d->s->row(y);
+            // k is moved so that it can be indexed with the x of the surface
             const u8 *k = &m.m[(size_t)(y - d->oy - m.b.t) * m.b.w()] - m.b.l - d->ox;
             for (int x = q.l; x < q.r; x++)
                 if (k[x] && !p.skip(x, y)) o[x] = rop2(rop, p.at(x, y), o[x]);
@@ -578,6 +679,7 @@ static void paintMask(DC *d, const Mask &m, const Paint &p, int rop) {
     });
 }
 
+// The part of r that can be seen, so that masks stay small.
 static Rc limit(DC *d, Rc r) {
     Rc c = clipOf(d).box().off(-d->ox, -d->oy);
     return isect(r, c);
@@ -585,10 +687,12 @@ static Rc limit(DC *d, Rc r) {
 
 typedef shapes::Pt Pt;
 
+// the width of the DC's pen in dots, at least 1
 static int penW(DC *d) {
     return std::max(1, d->pen->width <= 1 ? 1 : dw(d, d->pen->width));
 }
 
+// The rectangle around some points, w dots larger on each side.
 static Rc around(const vector<Pt> &p, int w) {
     Rc b{1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};
     for (auto &q : p) {
@@ -600,6 +704,7 @@ static Rc around(const vector<Pt> &p, int w) {
     return {b.l - w, b.t - w, b.r + w, b.b + w};
 }
 
+// Fills polygons in a mask with v (0 takes away).
 static void fillMask(Mask &m, const vector<vector<Pt>> &ps, bool winding, u8 v = 1, bool close = true) {
     shapes::fill(ps, winding, close, m.b.t, m.b.b, [&](int y, int x0, int x1) {
         x0 = std::max(x0, m.b.l);
@@ -608,11 +713,14 @@ static void fillMask(Mask &m, const vector<vector<Pt>> &ps, bool winding, u8 v =
     });
 }
 
-static void strokePts(DC *d, const vector<Pt> &p) { // a line without its last point, with the DC's pen
+// Draws lines from point to point with the DC's pen, without the last point.
+static void strokePts(DC *d, const vector<Pt> &p) {
     if (!d->s || p.size() < 2 || d->pen->style == 5) return;
     int w = penW(d);
     Rc b = limit(d, around(p, w));
     if (b.empty()) return;
+    // Only thin pens have dashes. With an opaque background the gaps are painted too, in the background
+    // color.
     shapes::Dash dash(w == 1 ? d->pen->style : 0);
     bool gap = dash.on && d->bkmode == 2;
     Mask m(b), gaps(gap ? b : Rc{});
@@ -627,6 +735,7 @@ static void strokePts(DC *d, const vector<Pt> &p) { // a line without its last p
             });
         }
     else {
+        // thick: each piece is the outline of the pen's tip moved along
         auto t = shapes::tip(w);
         for (size_t i = 0; i + 1 < p.size(); i++) fillMask(m, {shapes::stroke(t, p[i], p[i + 1])}, true);
     }
@@ -640,6 +749,7 @@ static void strokePts(DC *d, const vector<Pt> &p) { // a line without its last p
     paintMask(d, m, q, d->rop2);
 }
 
+// see gdi.h; does not use the pen
 void lineTo(DC *d, int x0, int y0, int x1, int y1, u32 color) {
     Rc b = limit(d, {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1) + 1, std::max(y0, y1) + 1});
     if (b.empty()) return;
@@ -650,6 +760,7 @@ void lineTo(DC *d, int x0, int y0, int x1, int y1, u32 color) {
     paintMask(d, m, q, 13);
 }
 
+// Fills polygons with a brush. mode: 1 alternate, 2 winding. close: see shapes::fill.
 static void polyFill(DC *d, const vector<vector<Pt>> &ps, OP brush, int mode, bool close = true) {
     Rc b{1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};
     for (auto &p : ps)
@@ -664,22 +775,27 @@ static void polyFill(DC *d, const vector<vector<Pt>> &ps, OP brush, int mode, bo
     paintMask(d, m, paintOf(d, brush), d->rop2);
 }
 
-// an ellipse, a rounded rectangle or a part of an ellipse; mode 0 closed shape, 1 arc, 2 chord, 3 pie
+// An ellipse, a rounded rectangle or a part of an ellipse. r: the box, ew and eh: size of the oval at the
+// corners, as large as the box for an ellipse. mode: 0 closed shape, 1 arc, 2 chord, 3 pie. from, to: the
+// points that give the directions in which a part begins and ends, against the clock.
 static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt to = {}) {
     if (r.w() < 2 || r.h() < 2 || !d->s) return;
     bool pen = d->pen->style != 5;
     int w = pen ? penW(d) : 0;
     if (limit(d, {r.l - w, r.t - w, r.r + w, r.b + w}).empty()) return;
+    // The edge of the box q; gw makes the corners larger or smaller, for outlines at a distance.
     auto ring = [&](Rc q, int gw) {
         return shapes::ring(q.l, q.t, q.w(), q.h(), ew >= r.w() ? q.w() : std::max(0, ew + gw),
             eh >= r.h() ? q.h() : std::max(0, eh + gw));
     };
     vector<Pt> p = ring(r, 0);
     if (p.empty()) return;
+    // A part: find the dots of the edge that lie in the two directions.
     if (mode) {
         double cx = (r.l + r.r - 1) / 2.0, cy = (r.t + r.b - 1) / 2.0, W = std::max(1, r.w() - 1),
                H = std::max(1, r.h() - 1);
         int n = p.size();
+        // Angles are measured as if the ellipse were a circle.
         auto near = [&](Pt q) {
             double a = atan2(-(q.second - cy) * W, (q.first - cx) * H), bd = 9;
             int best = 0;
@@ -695,6 +811,7 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
         };
         int s = near(from), e = near(to);
         vector<Pt> q;
+        // collect the dots in between; a chord leaves out the last one
         for (int i = s;;) {
             q.push_back(p[i]);
             i = (i + 1) % n;
@@ -703,6 +820,7 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
                 break;
             }
         }
+        // a pie also goes to the middle
         if (mode == 3) q.push_back({(r.l + r.r - 1) >> 1, (r.t + r.b - 1) >> 1});
         if (mode != 1) {
             polyFill(d, {q}, d->brush, 1);
@@ -711,6 +829,8 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
         strokePts(d, q);
         return;
     }
+    // A thick pen inside the frame (style 6): the outline stays in the box. Everything between the edge and a
+    // smaller shape belongs to the pen, the smaller shape to the brush.
     if (d->pen->style == 6 && w > 1) {
         Rc b = limit(d, r);
         Mask m(b);
@@ -731,6 +851,7 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
         paintMask(d, m, k, d->rop2);
         return;
     }
+    // The normal pen lies on the edge, half of it outside.
     polyFill(d, {p}, d->brush, 1);
     if (!pen) return;
     if (w == 1) {
@@ -738,11 +859,13 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
         strokePts(d, p);
         return;
     }
+    // a, z: the thickness outside and inside
     int a = w / 2, z = w - a;
     Mask m(limit(d, {r.l - a, r.t - a, r.r + z, r.b + z}));
     fillMask(m, {ring({r.l - a, r.t - a, r.r + z, r.b + z}, w)}, false);
     Rc in{r.l + z, r.t + z, r.r - a, r.b - a};
     if (!in.empty()) {
+        // no rounding left at the inner corners: take a plain box
         if (ew < r.w() && eh < r.h() && ew - w < 2 && eh - w < 2)
             fillMask(m, {{{in.l, in.t}, {in.r, in.t}, {in.r, in.b}, {in.l, in.b}}}, false, 0);
         else
@@ -753,17 +876,21 @@ static void roundShape(DC *d, Rc r, int ew, int eh, int mode, Pt from = {}, Pt t
     paintMask(d, m, k, d->rop2);
 }
 
+// A rectangle, r in device units.
 static void rectangle(DC *d, Rc r) {
+    // One dot: Windows paints nothing.
     if (r.w() == 1 && r.h() == 1) return;
     if (d->pen->style == 5) r.r--, r.b--;
     if (r.empty() || !d->s) return; // without a pen the last column and row stay out
     int w = d->pen->style == 5 ? 0 : penW(d);
+    // A thick pen lies on the edge, except with style 6, where it stays inside.
     if (d->pen->style != 6 && w > 1) {
         r.l -= w / 2;
         r.t -= w / 2;
         r.r += (w - 1) / 2;
         r.b += (w - 1) / 2;
     }
+    // put: fills a rectangle. First the inside with the brush, then the frame.
     Rc in{r.l + w, r.t + w, r.r - w, r.b - w};
     auto put = [&](Rc q, const Paint &p) {
         q = limit(d, q);
@@ -773,6 +900,7 @@ static void rectangle(DC *d, Rc r) {
         paintMask(d, m, p, d->rop2);
     };
     put(in, paintOf(d, d->brush));
+    // thin pens with dashes
     if (w == 1 && d->pen->style && d->pen->style < 5) {
         strokePts(d, {{r.l, r.t}, {r.r - 1, r.t}, {r.r - 1, r.b - 1}, {r.l, r.b - 1}, {r.l, r.t}});
         return;
@@ -780,6 +908,7 @@ static void rectangle(DC *d, Rc r) {
     if (w) {
         Paint p;
         p.c = pixS(d, d->pen->color);
+        // Four bars that do not overlap, for the sake of rop2.
         put({r.l, r.t, r.r, std::min(r.t + w, r.b)}, p);
         put({r.l, std::max(r.b - w, r.t + w), r.r, r.b}, p);
         put({r.l, r.t + w, std::min(r.l + w, r.r), r.b - w}, p);
@@ -787,9 +916,13 @@ static void rectangle(DC *d, Rc r) {
     }
 }
 
-// ---- pictures
-void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) { // to and from can be mirrored
+// ---- Pictures
+
+// Copies `from` on the surface src to `to` in the DC, see gdi.h.
+void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) {
     if (!d->s || !src) return;
+    // Mirrored rectangles are put in order. mx, my: the copy itself has to be mirrored, left to right or
+    // upside down.
     bool mx = to.r < to.l, my = to.b < to.t;
     if (mx) std::swap(to.l, to.r);
     if (my) std::swap(to.t, to.b);
@@ -804,14 +937,18 @@ void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) { // to and from
     if (to.empty() || from.empty()) return;
     Rc box = limit(d, to);
     if (to.w() == from.w() && to.h() == from.h() && !mx && !my)
-        box = isect(box, Rc{0, 0, src->w, src->h}.off(
-                             to.l - from.l, to.t - from.t)); // nothing is copied from beyond the edge
+        // Without stretching nothing is copied from beyond the edge of the source.
+        box = isect(box, Rc{0, 0, src->w, src->h}.off(to.l - from.l, to.t - from.t));
     if (box.empty()) return;
+    // conv: from monochrome to colors, 0 becomes the text color, 1 the background. down: the other way round.
     bool dm = d->s->mono, conv = src->mono && !dm, down = !src->mono && dm;
     u32 t = pix(d, d->text), k = pix(d, d->bk);
     int w = box.w(), h = box.h();
+    // S: the source, cut out, stretched and converted, as large as box. Because of this copy source and
+    // destination may overlap.
     vector<u32> S((size_t)w * h);
     bool same1 = to.w() == from.w() && to.h() == from.h() && !mx && !my;
+    // xs: the source column for each column
     vector<int> xs(w);
     for (int x = 0; x < w; x++) {
         int q = box.l + x - to.l;
@@ -819,13 +956,12 @@ void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) { // to and from
                 : mx  ? from.r - 1 - shapes::lines(q, from.w(), to.w(), false).first
                       : from.l + shapes::lines(q, from.w(), to.w(), false).first;
     }
-    bool merge =
-        src->mono && !same1 && d->stretch != 3 &&
-        (from.w() > to.w() ||
-            from.h() >
-                to.h()); // black on white (or white on black) keeps thin lines when it shrinks a two-colour picture
+    // When a two-color picture shrinks, black on white (stretch mode 1) keeps thin black lines and white on
+    // black (2) thin white ones: all dots that fall together count. With mode 3 lines are left out.
+    bool merge = src->mono && !same1 && d->stretch != 3 && (from.w() > to.w() || from.h() > to.h());
     for (int y = 0; y < h; y++) {
         int q = box.t + y - to.t;
+        // ln: the source lines for this line, from first to before second
         auto ln = same1 ? std::make_pair(q, q + 1) : shapes::lines(q, from.h(), to.h(), true);
         if (my) ln = {from.h() - ln.second, from.h() - ln.first};
         int sy = from.t + (my ? ln.second - 1 : ln.first);
@@ -851,6 +987,7 @@ void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) { // to and from
             o[x] = conv ? (v ? k : t) : down ? (v == srcBk ? 0xffffff : 0) : v;
         }
     }
+    // combine with what is there
     u8 r = rop >> 16;
     Paint p = paintOf(d, d->brush);
     bool needP = (r >> 4) != (r & 15);
@@ -867,6 +1004,7 @@ void blit(DC *d, Rc to, Surf *src, Rc from, u32 rop, u32 srcBk) { // to and from
     });
 }
 
+// Icons and cursors: AND with a, then XOR with b. The colors must be black and white, as a is monochrome.
 void maskDraw(DC *d, int x, int y, Surf *a, Surf *b) {
     u32 t = d->text, k = d->bk;
     d->text = 0;
@@ -878,6 +1016,7 @@ void maskDraw(DC *d, int x, int y, Surf *a, Surf *b) {
     d->bk = k;
 }
 
+// a number in memory, low byte first, 2 or 4 bytes
 static u16 le(const u8 *p) {
     return p[0] | p[1] << 8;
 }
@@ -886,6 +1025,9 @@ static u32 le4(const u8 *p) {
     return le(p) | (u32)le(p + 2) << 16;
 }
 
+// Bytes of a DIB header with its color table. A header of 12 bytes is the old one of OS/2, whose table has 3
+// bytes per color, else 4. The number of colors is at offset 32, 0 for all that the depth allows. With
+// compression 3 (offset 16) three masks follow.
 u32 dibColors(const u8 *h) {
     u32 n = le4(h);
     if (n == 12) {
@@ -898,6 +1040,8 @@ u32 dibColors(const u8 *h) {
            (b > 8 && n >= 20 && le4(h + 16) == 3 ? 12 : 0);
 }
 
+// The color table as 00RRGGBB, filled up to all values that a dot can have. Empty for more than 8 bits per
+// dot.
 static vector<u32> dibTable(const u8 *h, DC *d, int usage) {
     vector<u32> v;
     u32 n = le4(h);
@@ -907,6 +1051,7 @@ static vector<u32> dibTable(const u8 *h, DC *d, int usage) {
     if (n >= 36 && le4(h + 32) && (int)le4(h + 32) < cnt) cnt = le4(h + 32);
     const u8 *q = h + n;
     for (int i = 0; i < cnt; i++) {
+        // usage 1 (DIB_PAL_COLORS): words that are indexes into the DC's palette
         if (usage == 1) {
             u32 k = le(q + i * 2);
             v.push_back(d && d->pal && k < d->pal->pal.size() ? d->pal->pal[k] & 0xffffff : 0);
@@ -919,18 +1064,25 @@ static vector<u32> dibTable(const u8 *h, DC *d, int usage) {
     return v;
 }
 
+// see gdi.h
 std::shared_ptr<Surf> dibSurf(const u8 *h, const u8 *bits, DC *d, int usage, bool *mono) {
     u32 n = le4(h);
     int w = n == 12 ? le(h + 4) : (s32)le4(h + 4), ht = n == 12 ? le(h + 6) : (s32)le4(h + 8),
         b = n == 12 ? le(h + 10) : le(h + 14);
     u32 comp = n == 12 ? 0 : le4(h + 16);
+    // A negative height means that the first line is the top one.
     bool top = ht < 0;
     if (top) ht = -ht;
     if (w <= 0 || ht <= 0 || w > 32000 || ht > 32000) return nullptr;
     vector<u32> t = dibTable(h, d, usage);
+    // Black and white in this order: the callers then make a monochrome bitmap of it.
     if (mono) *mono = b == 1 && t[0] == 0 && t[1] == 0xffffff;
     auto s = std::make_shared<Surf>(w, ht);
+    // lines are filled up to 4 bytes
     int pitch = ((w * b + 31) / 32) * 4;
+    // Compressed: 1 = RLE8, 2 = RLE4. Pairs of bytes: a count and a value (for RLE4 two colors that take
+    // turns). Count 0 is a sign: 0 end of the line, 1 end of the picture, 2 move by x, y, else so many single
+    // dots, filled up to an even number of bytes.
     if (comp == 1 || comp == 2) {
         int x = 0, y = 0;
         const u8 *p = bits;
@@ -958,6 +1110,7 @@ std::shared_ptr<Surf> dibSurf(const u8 *h, const u8 *bits, DC *d, int usage, boo
         }
         return s;
     }
+    // not compressed
     for (int y = 0; y < ht; y++) {
         const u8 *q = bits + (size_t)pitch * (top ? y : ht - 1 - y);
         u32 *o = s->row(y);
@@ -971,6 +1124,7 @@ std::shared_ptr<Surf> dibSurf(const u8 *h, const u8 *bits, DC *d, int usage, boo
         case 8:
             for (int x = 0; x < w; x++) o[x] = t[q[x]];
             break;
+        // 5 bits per color
         case 16:
             for (int x = 0; x < w; x++) {
                 u16 v = le(q + x * 2);
@@ -988,7 +1142,14 @@ std::shared_ptr<Surf> dibSurf(const u8 *h, const u8 *bits, DC *d, int usage, boo
     return s;
 }
 
-// ---- fonts: the .FON files of the Windows folder and TrueType
+// ---- Fonts: the .FON files of the Windows folder and TrueType
+
+// A bitmap font as it is in the file. p points to its header; the offsets used here and in realize():
+//    0  version, 200h or 300h     76  internal leading       88  height         96  last character
+//   66  type, bit 0 = vector      78  external leading       90  pitch, family  97  default character - first
+//   74  ascent                    83  weight                 91  average width  98  space - first
+//   80  italic                    85  character set          93  widest         105 offset of the name
+//                                 86  width, 0 = variable    95  first character
 struct Fnt {
     const u8 *p;
     string face;
@@ -1006,8 +1167,11 @@ struct Fnt {
     u8 charset() const { return p[85]; }
 };
 
+// all bitmap fonts, filled by gdiInit()
 static vector<Fnt> fnts;
 
+// A bitmap font in use. k, kx: how many times larger it is drawn. bold and ital are imitated: a second dot to
+// the right, and a slant.
 struct RFont : Font {
     Fnt f;
     int k = 1, kx = 1;
@@ -1018,8 +1182,11 @@ struct RFont : Font {
         auto it = g.find(ch);
         if (it != g.end()) return it->second;
         Glyph &o = g[ch];
+        // A character the font does not have shows the default one.
         int first = f.p[95], last = f.p[96];
         int i = ch >= first && ch <= last ? ch - first : f.p[97];
+        // The table of widths and offsets of the pictures begins at 148 (version 3, entries of 6 bytes) or
+        // 118 (4).
         bool v3 = f.at(0, 2) >= 0x300;
         const u8 *e = f.p + (v3 ? 148 + i * 6 : 118 + i * 4);
         int w = le(e);
@@ -1030,6 +1197,8 @@ struct RFont : Font {
         o.h = H * k;
         o.adv = w * kx + bold;
         o.a.assign((size_t)o.w * o.h, 0);
+        // The picture is stored in columns of 8 dots: first the left column from top to bottom, then the
+        // next.
         for (int y = 0; y < o.h; y++) {
             int sy = y / k, sh = ital ? (H - 1 - sy) / 4 : 0;
             for (int x = 0; x < w; x++)
@@ -1043,6 +1212,7 @@ struct RFont : Font {
     }
 };
 
+// The font that WIN.INI puts in the place of another ([FontSubstitutes]). The two old names always work.
 static string subst(const string &f) {
     string v = iniGet("WIN.INI", "FontSubstitutes", f, "");
     if (v.empty()) {
@@ -1053,7 +1223,10 @@ static string subst(const string &f) {
     return v;
 }
 
-static Font *realize(const LogFont &l0, int height, int width) { // height as in LOGFONT, in device units
+// Finds the font that comes closest to what a program asks for and makes it. height as in LOGFONT but in
+// dots: a positive one is the cell, a negative one the characters without internal leading. width is in dots,
+// 0 for the natural one. Never fails. The result is kept, as programs select the same few fonts all the time.
+static Font *realize(const LogFont &l0, int height, int width) {
     LogFont l = l0;
     char key[200];
     snprintf(key, 200, "%s|%d|%d|%d|%d|%d|%d|%d|%d", upper(l.face).c_str(), height, width, l.weight, l.italic,
@@ -1061,6 +1234,7 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
     static std::map<string, Font *> cache;
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
+    // no height given
     if (!height) height = -16;
     int want = abs(height);
     string face = subst(l.face);
@@ -1071,12 +1245,17 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
             if (same(x.family, f)) return true;
         return false;
     };
+    // A font of signs only comes when it is asked for with its character set (2); " " is a name nothing has.
+    // Terminal has the character set 255 and is treated the same way.
     bool sym = l.charset == 2;
     if (!l.charset && !same(face, "Symbol")) {
         for (auto &x : ttFonts())
             if (x.symbol && same(x.family, face)) face = " ";
         if (same(face, "Terminal")) face = " ";
-    } // a font of signs only comes when asked for as such
+    }
+    // There is no such font. Choose one by character set (255 = OEM), fixed width, and family: 10h Roman,
+    // 30h Modern. Up to 20 dots a bitmap font, above a TrueType one. A name without a family gives Times New
+    // Roman.
     if (!known(face)) {
         bool big = want > 20;
         int fam = l.pitch & 0xf0;
@@ -1096,12 +1275,15 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
             face = big ? "Arial" : "MS Sans Serif";
         if (!known(face)) face = "System";
     }
+    // The best size among the bitmap fonts. Too small costs 2 per dot and too large 40, so nearly always the
+    // next smaller one.
     const Fnt *best = nullptr;
     int score = 1 << 30, bestH = 0;
     for (auto &x : fnts)
         if (same(x.face, face)) {
             int h = height > 0 ? x.height() : x.height() - x.il();
             int s = h <= want ? (want - h) * 2 : (h - want) * 40;
+            // Terminal has sizes that differ only in width.
             if (width && same(face, "Terminal")) s += abs((int)x.at(86, 2) - width) * 10;
             if (s < score) {
                 score = s;
@@ -1109,6 +1291,7 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
                 bestH = h;
             }
         }
+    // the TrueType file with the right style: bold counts more than italic
     const TTInfo *tt = nullptr;
     int ts = 99;
     for (auto &x : ttFonts())
@@ -1120,12 +1303,14 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
             }
         }
     Font *o = nullptr;
+    // TrueType is taken when no bitmap font fits within 2 dots.
     if (tt && (!best || score > 4))
         o = ttMake(*tt, height < 0 ? want : ttEmFor(*tt, want), width, l.weight > 550, l.italic);
     if (!o) {
         if (!best) best = &fnts[0];
         RFont *r = new RFont;
         r->f = *best;
+        // A bitmap font grows by whole factors only. System and Fixedsys never do.
         r->k = std::clamp(bestH ? want / bestH : 1, 1, 8);
         if (same(face, "System") || same(face, "Fixedsys")) r->k = 1;
         r->kx = r->k;
@@ -1152,11 +1337,14 @@ static Font *realize(const LogFont &l0, int height, int width) { // height as in
         m.face = best->face;
         o = r;
     }
+    // Underline and strikeout do not change the characters; glyphs() draws the bars.
     o->m.under = l.under;
     o->m.strike = l.strike;
     return cache[key] = o;
 }
 
+// The heights of stock fonts are in dots already and ignore the mapping. For others 0 must stay 0 (default
+// size) and a negative height stay negative.
 Font *fontOf(DC *d) {
     LogFont &l = d->font->lf;
     return realize(l,
@@ -1175,16 +1363,20 @@ int textWidth(DC *d, const string &s) {
     return w;
 }
 
+// SetTextJustification: the dots that the spaces in s get in addition
 static int breaks(DC *d, const string &s) {
     if (!d->brkN || !d->brk) return 0;
     int n = std::count(s.begin(), s.end(), ' ');
     return n * dw(d, d->brk) / d->brkN;
 }
 
+// Draws characters at x, y (top left corner of the first cell, device units), without background. dx: the
+// distances between characters or null. clip is on the surface.
 static void glyphs(DC *d, int x, int y, const string &s, u32 cr, const int *dx, const Rgn &clip) {
     Font *f = fontOf(d);
     u32 c0 = pixS(d, cr);
     bool mono = d->s->mono;
+    // X, Y: the place on the surface; ex: additional space, which can be negative
     int X = x + d->ox, Y = y + d->oy, ex = d->extra ? dw(d, d->extra) * (d->extra < 0 ? -1 : 1) : 0,
         start = X;
     Rc cb = clip.box();
@@ -1198,6 +1390,8 @@ static void glyphs(DC *d, int x, int y, const string &s, u32 cr, const int *dx, 
                     u32 *o = d->s->row(yy);
                     const u8 *a = &g.a[(size_t)(yy - r.t) * g.w] - r.l;
                     for (int xx = z.l; xx < z.r; xx++)
+                        // v: how much ink. TrueType edges are mixed with what is there; a monochrome picture
+                        // takes a dot from the middle on.
                         if (u32 v = a[xx]) {
                             if (v == 255 || mono) {
                                 if (v >= 128) o[xx] = c0;
@@ -1219,6 +1413,7 @@ static void glyphs(DC *d, int x, int y, const string &s, u32 cr, const int *dx, 
             if (s[i] == ' ' && d->brkN) X += dw(d, d->brk) / d->brkN;
         }
     }
+    // a bar under or through the text, thicker for large fonts
     auto bar = [&](int yy) {
         for (auto &q : clip.v) {
             Rc z = isect(q, {start, yy, X, yy + std::max(1, f->m.h / 18)});
@@ -1235,22 +1430,26 @@ void textAt(DC *d, int x, int y, const string &s, u32 c0) {
     glyphs(d, x, y, s, c0, nullptr, clipOf(d));
 }
 
-void textOut(DC *d, int x, int y, const string &s, int fl, const Rc *rc,
-    const int *dx) { // x, y logical; rc and dx in device units
+// The whole of TextOut. x and y are logical, rc and dx in device units. fl: 2 fills rc with the background
+// color, 4 clips the text to it (ETO_OPAQUE, ETO_CLIPPED).
+void textOut(DC *d, int x, int y, const string &s, int fl, const Rc *rc, const int *dx) {
     if (!d->s) return;
     Font *f = fontOf(d);
+    // TA_UPDATECP: the text begins at the current position, whatever x and y say
     if (d->align & 1) {
         x = d->px;
         y = d->py;
     }
     int X = x, Y = y;
     lp2dp(d, X, Y);
+    // w: the width of the whole text
     int w = 0;
     if (dx)
         for (size_t i = 0; i < s.size(); i++) w += dx[i];
     else
         w = textWidth(d, s) + breaks(d, s) +
             (int)s.size() * (d->extra ? dw(d, d->extra) * (d->extra < 0 ? -1 : 1) : 0);
+    // Alignment. Across: 0 left, 2 right, 6 center. Down: 0 top, 8 bottom, 24 baseline.
     int ha = d->align & 6, va = d->align & 24;
     if (ha == 2)
         X -= w;
@@ -1272,8 +1471,10 @@ void textOut(DC *d, int x, int y, const string &s, int fl, const Rc *rc,
         }
     };
     if (rc && (fl & 2)) fill(*rc);
+    // An opaque background covers the cells of the text.
     if (d->bkmode == 2 && !s.empty()) fill({X, Y, X + w, Y + f->m.h});
     glyphs(d, X, Y, s, d->text, dx, clip);
+    // Move the current position behind the text; to its start if it is right aligned, not at all if centered.
     if (d->align & 1) {
         int lx = X + (ha == 2 ? 0 : w), ly = 0;
         dp2lp(d, lx, ly);
@@ -1281,8 +1482,11 @@ void textOut(DC *d, int x, int y, const string &s, int fl, const Rc *rc,
     }
 }
 
-// ---- start: stock objects and the bitmap fonts
+// ---- Start: stock objects and the bitmap fonts
+
+// Reads the fonts and creates the objects. Called once, before any program runs.
 void gdiInit() {
+    // The fonts keep pointing into the files, so these stay in memory.
     static vector<vector<u8>> keep;
     for (const char *n : {"VGASYS.FON", "VGAFIX.FON", "VGAOEM.FON", "SSERIFE.FON", "SERIFE.FON", "COURE.FON",
              "SMALLE.FON", "SYMBOLE.FON"}) {
@@ -1297,16 +1501,22 @@ void gdiInit() {
         fclose(f);
         keep.push_back(b);
         const u8 *p = keep.back().data();
+        // A .FON file is a library in the NE format whose resources are the fonts. ne: its header (its place
+        // is at offset 60), r: the table of resources, whose first word says by how much offsets are shifted.
         u32 ne = le4(p + 60), r = ne + le(p + ne + 0x24);
         int sh = le(p + r);
         const u8 *q = p + r + 2;
         while (le(q)) {
+            // a group: type, count, 4 bytes unused; then 12 bytes for each resource, the first word is its
+            // place
             int t = le(q), cnt = le(q + 2);
             q += 8;
             while (cnt--) {
+                // 8008h: a font
                 if (t == 0x8008) {
                     Fnt x;
                     x.p = p + ((u32)le(q) << sh);
+                    // no vector fonts
                     if (!(le(x.p + 66) & 1)) {
                         x.face = (const char *)x.p + le4(x.p + 105);
                         fnts.push_back(x);
@@ -1320,6 +1530,8 @@ void gdiInit() {
         fprintf(stderr, "No fonts: C:\\WINDOWS\\SYSTEM\\VGASYS.FON is needed\n");
         exit(1);
     }
+    // Stock objects, by number: brushes 0 white to 4 black, 5 none; pens 6 white, 7 black, 8 none; fonts 10
+    // to 14 and 16; 15 the palette.
     auto add = [&](int i, OP o) {
         o->stock = true;
         stock[i] = addObj(o);
@@ -1347,6 +1559,7 @@ void gdiInit() {
         o->color = 0xffffff;
         add(8, o);
     }
+    // i: number, h: cell height, cs: character set, pitch: pitch and family
     auto fnt = [&](int i, const char *face, int h, int cs, int pitch, int weight) {
         OP o = std::make_shared<Obj>(OFont);
         o->lf.face = face;
@@ -1362,6 +1575,7 @@ void gdiInit() {
     fnt(13, "System", 16, 0, 0x22, 700);
     fnt(14, "System", 16, 0, 0x22, 700);
     fnt(16, "Fixedsys", 15, 0, 0x31, 400);
+    // the 20 colors that Windows itself uses on a screen with 256
     {
         OP o = std::make_shared<Obj>(OPal);
         static const u32 p[20] = {0, 0x800000, 0x8000, 0x808000, 0x80, 0x800080, 0x8080, 0xc0c0c0, 0xc0dcc0,
@@ -1374,7 +1588,9 @@ void gdiInit() {
     std::fill(screenSurf->px.begin(), screenSurf->px.end(), 0xc0c0c0);
 }
 
-// ---- the functions
+// ---- The functions
+
+// D(i): the DC in argument i as d; the function returns 0 if there is none. PT: two words as one result.
 #define D(i)                                                                                                 \
     DC *d = dcOf(a[i]);                                                                                      \
     if (!d) return 0
@@ -1384,6 +1600,7 @@ API(GDI, SelectObject, "ww") {
     return selectObj(a[0], a[1]);
 }
 
+// Programs also delete DCs with it.
 API(GDI, DeleteObject, "w") {
     if (dcs.count(a[0])) {
         freeDC(a[0]);
@@ -1402,10 +1619,12 @@ API(GDI, IsGDIObject, "w") {
     return obj(a[0]) != nullptr || dcs.count(a[0]);
 }
 
+// A new origin counts from the next time the brush is selected, so there is nothing to do here.
 API(GDI, UnrealizeObject, "w") {
     return 1;
-} // a new origin counts from the next time the brush is selected
+}
 
+// Brushes. Styles and hatches are the numbers of Windows, see Obj in gdi.h.
 API(GDI, CreateSolidBrush, "l") {
     return makeBrush(a[0]);
 }
@@ -1419,6 +1638,7 @@ API(GDI, CreateHatchBrush, "wl") {
 }
 
 API(GDI, CreatePatternBrush, "w") {
+    // A pattern has at most 8 x 8 dots, taken from the top left corner of the bitmap.
     OP b = obj(a[0], OBitmap);
     if (!b) return 0;
     OP o = std::make_shared<Obj>(OBrush);
@@ -1429,6 +1649,7 @@ API(GDI, CreatePatternBrush, "w") {
     return addObj(o);
 }
 
+// The handle is a memory block with a DIB in it: header, colors, dots.
 API(GDI, CreateDIBPatternBrush, "ww") {
     FP p = glock(a[0]);
     if (!p) return 0;
@@ -1442,6 +1663,7 @@ API(GDI, CreateDIBPatternBrush, "ww") {
     return addObj(o);
 }
 
+// LOGBRUSH: style, color (long), hatch. For a pattern (3) the last word is the bitmap.
 API(GDI, CreateBrushIndirect, "p") {
     int st = r16(a[0]);
     if (st == 3) {
@@ -1461,10 +1683,13 @@ API(GDI, CreatePen, "wwl") {
     return makePen(a[0], a.s(1), a[2]);
 }
 
+// LOGPEN: style, width as a POINT whose y does not count, color
 API(GDI, CreatePenIndirect, "p") {
     return makePen(r16(a[0]), (s16)r16(a[0] + 2), r32(a[0] + 6));
 }
 
+// LOGFONT, 50 bytes: height, width, angle, angle of the characters, weight (words), eight bytes, the name
+// (32).
 static LogFont getLf(FP p) {
     LogFont l;
     l.h = (s16)r16(p);
@@ -1517,6 +1742,8 @@ API(GDI, CreateFont, "wwwwwwwwwwwwwp") {
     return addObj(o);
 }
 
+// Fills in the structure that describes the object: LOGPEN, LOGBRUSH, LOGFONT, BITMAP, or the size of a
+// palette. Returns the number of bytes.
 API(GDI, GetObject, "wwp") {
     OP o = obj(a[0]);
     if (!o) return 0;
@@ -1546,6 +1773,7 @@ API(GDI, GetObject, "wwp") {
         putLf(b, o->lf);
         n = 50;
         break;
+    // BITMAP: type 0, width, height, bytes per line, planes, bits per dot, pointer to the dots (only WinG)
     case OBitmap:
         p2(2, o->bmp->w);
         p2(4, o->bmp->h);
@@ -1565,9 +1793,12 @@ API(GDI, GetObject, "wwp") {
     if (!HI(a[2])) return 0;
     n = std::min<int>(n, a[1]);
     if (n) memcpy(gp(a[2], n), b, n);
+    // for a font only up to the end of its name
     return o->type == OFont ? std::min<int>(n, 19 + o->lf.face.size()) : n;
 }
 
+// Calls the program's function for each pen (type 1) or brush (2) that the display has: solid ones in 16
+// colors.
 API(GDI, EnumObjects, "wwpp") {
     D(0);
     static u16 seg = galloc(0, 64, 0xffff);
@@ -1590,12 +1821,16 @@ API(GDI, EnumObjects, "wwpp") {
     return r;
 }
 
-// ---- bitmaps
+// ---- Bitmaps
+
+// An empty bitmap, black. 0 if the size makes no sense.
 static u16 blank(int w, int h, bool mono) {
     if (w <= 0 || h <= 0 || (s64)w * h > 200000000) return 0;
     return bitmapFrom(std::make_shared<Surf>(w, h, mono));
 }
 
+// Fills a picture from the bytes of a bitmap: lines from the top, each filled up to 2 bytes (a DIB has 4).
+// n: how many bytes there are. bpp: 1 or 24, 0 for what the picture has.
 static void setBits(Surf &s, const u8 *q, u32 n, int bpp = 0) {
     if (!bpp) bpp = s.mono ? 1 : 24;
     int pitch = (s.w * bpp + 15) / 16 * 2;
@@ -1609,8 +1844,11 @@ static void setBits(Surf &s, const u8 *q, u32 n, int bpp = 0) {
     s.dirty = true;
 }
 
+// Every bitmap that is not monochrome gets the depth of our screen. Bits are only taken with 24 bits per dot;
+// those for other depths have no known colors.
 API(GDI, CreateBitmap, "wwwwp") {
     bool mono = a[2] * a[3] == 1;
+    // Without a size there is a bitmap of one dot.
     u16 h = a[0] && a[1] ? blank(a.s(0), a.s(1), mono) : blank(1, 1, true);
     if (h && HI(a[4])) {
         Surf &s = *obj(h)->bmp;
@@ -1623,6 +1861,7 @@ API(GDI, CreateBitmap, "wwwwp") {
     return h;
 }
 
+// BITMAP, see GetObject
 API(GDI, CreateBitmapIndirect, "p") {
     FP p = a[0];
     bool mono = r8(p + 8) * r8(p + 9) == 1;
@@ -1653,6 +1892,7 @@ API(GDI, SetBitmapBits, "wlp") {
     return a[1];
 }
 
+// The bytes as SetBitmapBits takes them. Without a buffer it returns how many there are.
 API(GDI, GetBitmapBits, "wlp") {
     OP o = obj(a[0], OBitmap);
     if (!o) return 0;
@@ -1663,6 +1903,7 @@ API(GDI, GetBitmapBits, "wlp") {
     if (!n) return 0;
     u8 *q = gp(a[2], n);
     vector<u8> l(pitch);
+    // l holds the current line; a program can ask for a part of the last one
     for (u32 i = 0; i < n; i++) {
         if (i % pitch == 0) {
             std::fill(l.begin(), l.end(), 0);
@@ -1681,6 +1922,7 @@ API(GDI, GetBitmapBits, "wlp") {
     return n;
 }
 
+// Only a note that programs leave for each other, not the size of the bitmap.
 API(GDI, SetBitmapDimension, "www") {
     OP o = obj(a[0], OBitmap);
     if (!o) return 0;
@@ -1695,6 +1937,8 @@ API(GDI, GetBitmapDimension, "w") {
     return o ? PT(o->dimX, o->dimY) : 0;
 }
 
+// Arguments: DC, header, flags, dots, header with colors, usage. Flag 4 (CBM_INIT) fills the bitmap from the
+// dots, without it only the size and the depth count.
 API(GDI, CreateDIBitmap, "wplppw") {
     D(0);
     FP hp = HI(a[1]) ? a[1] : a[4];
@@ -1715,10 +1959,14 @@ API(GDI, CreateDIBitmap, "wplppw") {
         (d->s && d->s->mono) || le(h + (core ? 10 : 14)) == 1);
 }
 
+// Arguments: DC, bitmap, first line, number of lines, dots, header with colors, usage. Lines count from the
+// bottom.
 API(GDI, SetDIBits, "wwwwppw") {
     DC *d = dcOf(a[0]);
     OP o = obj(a[1], OBitmap);
     if (!o) return 0;
+    // A copy of the header, in which the height becomes the number of lines that there really are. Only
+    // possible without compression.
     vector<u8> h(
         gp(a[5]), gp(a[5]) + std::min<u32>(dibColors(gp(a[5], 12)), limitOf(HI(a[5])) + 1 - LO(a[5])));
     int full = le4(&h[0]) == 12 ? le(&h[6]) : le4(&h[8]);
@@ -1729,6 +1977,7 @@ API(GDI, SetDIBits, "wwwwppw") {
     auto s = dibSurf(h.data(), gp(a[4]), d, a[6]);
     if (!s) return 0;
     for (u32 y = 0; y < a[3] && (int)y < s->h; y++) {
+        // ty: the line in the bitmap, from the top
         int ty = full - 1 - (int)a[2] - (int)y;
         if (ty < 0 || ty >= o->bmp->h) continue;
         u32 *in = s->row(s->h - 1 - y), *q = o->bmp->row(ty);
@@ -1738,6 +1987,8 @@ API(GDI, SetDIBits, "wwwwppw") {
     return a[3];
 }
 
+// The other direction, same arguments. With no dots wanted it fills in the header, with 0 bits per dot in
+// the header it only tells size and depth.
 API(GDI, GetDIBits, "wwwwppw") {
     OP o = obj(a[1], OBitmap);
     if (!o) return 0;
@@ -1760,6 +2011,8 @@ API(GDI, GetDIBits, "wwwwppw") {
         w32(h + 16, 0);
         w32(h + 20, pitch * ht);
     }
+    // The color table we give: black and white, the 16 VGA colors, or with 8 bits these, a cube of 6 x 6 x 6
+    // colors and grays.
     vector<u32> t;
     if (bpp <= 8) {
         if (bpp == 1)
@@ -1777,6 +2030,7 @@ API(GDI, GetDIBits, "wwwwppw") {
         }
         FP q = h + (core ? 12 : r32(h));
         for (size_t i = 0; i < t.size(); i++) {
+            // usage 1: the numbers of the palette instead of colors
             if (a[6] == 1)
                 w16(q + i * 2, i);
             else {
@@ -1789,6 +2043,7 @@ API(GDI, GetDIBits, "wwwwppw") {
         }
     }
     if (!HI(a[4])) return a[3];
+    // near: colors already looked up
     std::map<u32, int> near;
     u8 *b = gp(a[4], pitch * a[3]);
     for (u32 k = 0; k < a[3]; k++) {
@@ -1805,6 +2060,7 @@ API(GDI, GetDIBits, "wwwwppw") {
                 q[x * 3 + 2] = p >> 16;
                 continue;
             }
+            // the nearest color of the table
             auto it = near.find(p);
             if (it == near.end()) {
                 int bi = 0, bd = 1 << 30;
@@ -1830,6 +2086,7 @@ API(GDI, GetDIBits, "wwwwppw") {
     return a[3];
 }
 
+// Draws a part of a DIB. dx, dy, w, h: where, logical. sx, sy, sw, sh: which part, counted from the bottom.
 static u32 stretchDib(DC *d, int dx, int dy, int w, int h, int sx, int sy, int sw, int sh, FP bits, FP bmi,
     int usage, u32 rop) {
     const u8 *hd = gp(bmi, 12);
@@ -1849,10 +2106,13 @@ API(GDI, StretchDIBits, "wwwwwwwwwppwl") {
         d, a.s(1), a.s(2), a.s(3), a.s(4), a.s(5), a.s(6), a.s(7), a.s(8), a[9], a[10], a[11], a[12]);
 }
 
+// Without stretching. Arguments: DC, x, y, width, height, source x, source y, first line, number of lines,
+// dots, header, usage. The program may pass the picture in strips; w and h are dots, not logical units.
 API(GDI, SetDIBitsToDevice, "wwwwwwwwwppw") {
     D(0);
     vector<u8> h(
         gp(a[10]), gp(a[10]) + std::min<u32>(dibColors(gp(a[10], 12)), limitOf(HI(a[10])) + 1 - LO(a[10])));
+    // As in SetDIBits: the height becomes the number of lines in this strip.
     bool core = le4(&h[0]) == 12;
     int full = core ? le(&h[6]) : le4(&h[8]), start = a[7], n = std::min<int>(a[8], full);
     if (!core && !le4(&h[16])) memcpy(&h[8], &n, 4);
@@ -1860,13 +2120,16 @@ API(GDI, SetDIBitsToDevice, "wwwwwwwwwppw") {
     if (!s) return 0;
     int x = a.s(1), y = a.s(2), w = a.s(3), ht = a.s(4), sx = a.s(5), sy = a.s(6);
     lp2dp(d, x, y);
+    // top: the wanted part in the whole picture from its top, off: where this strip begins
     int top = full - sy - ht, off = full - start - s->h;
     blit(d, {x, y, x + w, y + ht}, s.get(), {sx, top - off, sx + w, top - off + ht}, 0xcc0020);
     return n;
 }
 
+// BitBlt, StretchBlt and PatBlt in one. All coordinates are logical, s is the DC of the source or null.
 static u32 stretch(DC *d, int x, int y, int w, int h, DC *s, int sx, int sy, int sw, int sh, u32 rop) {
     u8 r = rop >> 16;
+    // Does the operation depend on the source? If not it is a matter of brush and destination only.
     bool needS = (r >> 2 & 0x33) != (r & 0x33);
     int x1 = x + w, y1 = y + h;
     lp2dp(d, x, y);
@@ -1880,6 +2143,8 @@ static u32 stretch(DC *d, int x, int y, int w, int h, DC *s, int sx, int sy, int
     int u = sx + sw, v = sy + sh;
     lp2dp(s, sx, sy);
     lp2dp(s, u, v);
+    // A mirrored rectangle from x to x1 < x covers the dots x1 + 1 to x. Move it by one, as our rectangles
+    // leave out the right side.
     if (x1 < x) x++, x1++;
     if (y1 < y) y++, y1++;
     if (u < sx) sx++, u++;
@@ -1898,6 +2163,7 @@ API(GDI, StretchBlt, "wwwwwwwwwwl") {
     return stretch(d, a.s(1), a.s(2), a.s(3), a.s(4), dcOf(a[5]), a.s(6), a.s(7), a.s(8), a.s(9), a[10]);
 }
 
+// A frame of four bars, w and h thick, painted with the brush. Arguments: DC, rectangle, w, h, operation.
 API(GDI, FastWindowFrame, "wpwwl") {
     int x = (s16)r16(a[1]), y = (s16)r16(a[1] + 2), r = (s16)r16(a[1] + 4), b = (s16)r16(a[1] + 6),
         w = a.s(2), h = a.s(3);
@@ -1917,6 +2183,7 @@ API(GDI, PatBlt, "wwwwwl") {
     return stretch(d, a.s(1), a.s(2), a.s(3), a.s(4), nullptr, 0, 0, 0, 0, a[5]);
 }
 
+// -1 outside of the picture
 API(GDI, GetPixel, "www") {
     D(0);
     int x = a.s(1), y = a.s(2);
@@ -1936,6 +2203,8 @@ API(GDI, SetPixel, "wwwl") {
     return swapRB(pix(d, a[3]));
 }
 
+// Fills an area with the brush, starting at x, y (logical). type 0: up to a border in the color cr. type 1:
+// as far as the color cr goes. Neighbors are the four dots beside, above and below.
 static u32 flood(DC *d, int x, int y, u32 cr, int type) {
     lp2dp(d, x, y);
     x += d->ox;
@@ -1950,6 +2219,7 @@ static u32 flood(DC *d, int x, int y, u32 cr, int type) {
     };
     if (!in(x, y)) return 0;
     Rc b = cl.box();
+    // m: the dots found, device units. ok: the dots that may be painted, surface.
     Mask m(b.off(-d->ox, -d->oy));
     Mask ok(b);
     for (auto &r : cl.v)
@@ -1980,7 +2250,8 @@ API(GDI, ExtFloodFill, "wwwlw") {
     return flood(d, a.s(1), a.s(2), a[3], a[4]);
 }
 
-// ---- lines and shapes
+// ---- Lines and shapes
+
 API(GDI, MoveTo, "www") {
     D(0);
     u32 r = PT(d->px, d->py);
@@ -2005,6 +2276,7 @@ API(GDI, LineTo, "www") {
     return 1;
 }
 
+// n points in the program's memory, as device units
 static vector<Pt> pts(DC *d, FP p, int n) {
     vector<Pt> v;
     for (int i = 0; i < n; i++) {
@@ -2021,6 +2293,7 @@ API(GDI, Polyline, "wpw") {
     return 1;
 }
 
+// Several polygons as one shape. PolyPolygon leaves closing to the program.
 static void polygon(DC *d, const vector<vector<Pt>> &v, bool close) {
     polyFill(d, v, d->brush, d->poly, close);
     for (auto p : v) {
@@ -2028,7 +2301,7 @@ static void polygon(DC *d, const vector<vector<Pt>> &v, bool close) {
         if (close) p.push_back(p[0]);
         strokePts(d, p);
     }
-} // PolyPolygon leaves closing to the program
+}
 
 API(GDI, Polygon, "wpw") {
     D(0);
@@ -2036,6 +2309,7 @@ API(GDI, Polygon, "wpw") {
     return 1;
 }
 
+// Arguments: DC, points of all polygons, number of points of each, number of polygons.
 API(GDI, PolyPolygon, "wppw") {
     D(0);
     vector<vector<Pt>> v;
@@ -2069,6 +2343,7 @@ API(GDI, RoundRect, "wwwwwww") {
     return 1;
 }
 
+// Arguments: DC, box (4), start point (2), end point (2). mode: see roundShape.
 static u32 arc(Args &a, int mode) {
     D(0);
     Rc r = devRc(d, a.s(1), a.s(2), a.s(3), a.s(4));
@@ -2091,13 +2366,16 @@ API(GDI, Pie, "wwwwwwwww") {
     return arc(a, 3);
 }
 
+// Calls the program's function for each dot of a line. No DC.
 API(GDI, LineDDA, "wwwwpp") {
     shapes::line(a.s(0), a.s(1), a.s(2), a.s(3),
         [&](int x, int y) { callProc(a[4], {(u16)x, (u16)y, HI(a[5]), LO(a[5])}, cur->inst); });
     return 1;
 }
 
-// ---- attributes
+// ---- Attributes
+
+// Defines a function that sets a member of the DC and returns the old value, and one that reads it.
 #define SETGET(N, G, F)                                                                                      \
     API(GDI, N, "ww") {                                                                                      \
         D(0);                                                                                                \
@@ -2111,9 +2389,11 @@ API(GDI, LineDDA, "wwwwpp") {
     }
 
 SETGET(SetBkMode, GetBkMode, bkmode)
-SETGET(SetROP2, GetROP2, rop2) SETGET(SetPolyFillMode, GetPolyFillMode, poly)
-    SETGET(SetStretchBltMode, GetStretchBltMode, stretch) SETGET(SetTextAlign, GetTextAlign, align)
-        SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra) API(GDI, SetTextColor, "wl") {
+
+SETGET(SetROP2, GetROP2, rop2)
+SETGET(SetPolyFillMode, GetPolyFillMode, poly) SETGET(SetStretchBltMode, GetStretchBltMode, stretch)
+    SETGET(SetTextAlign, GetTextAlign, align) SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra)
+        API(GDI, SetTextColor, "wl") {
     D(0);
     u32 o = d->text;
     d->text = a[1];
@@ -2137,6 +2417,7 @@ API(GDI, GetBkColor, "w") {
     return d->bk;
 }
 
+// Counts for brushes that are selected from now on.
 API(GDI, SetBrushOrg, "www") {
     D(0);
     u32 o = PT(d->bx, d->by);
@@ -2150,6 +2431,8 @@ API(GDI, GetBrushOrg, "w") {
     return PT(d->bx, d->by);
 }
 
+// Where the DC begins on the screen. d->ox is the place in the picture of the window; userOrg adds the
+// window's.
 API(GDI, GetDCOrg, "w") {
     D(0);
     int x = d->ox, y = d->oy;
@@ -2170,6 +2453,7 @@ API(GDI, GetNearestColor, "wl") {
     return swapRB(pixS(d, a[1]));
 }
 
+// always 1 = absolute
 API(GDI, GetRelAbs, "w") {
     return 1;
 }
@@ -2181,15 +2465,19 @@ API(GDI, SetTextJustification, "www") {
     return 1;
 }
 
+// Mapping modes: 1 dots; 2 tenths and 3 hundredths of a millimeter; 4 hundredths and 5 thousandths of an
+// inch; 6 twips (1440 to an inch); 7 and 8 set by the program, 7 with equal scales across and down.
 API(GDI, SetMapMode, "ww") {
     D(0);
     int o = d->map, m = a[1];
     if (m < 1 || m > 8) return 0;
     d->map = m;
+    // Extents of window and viewport. All give 0.375 mm per dot. 7 begins like 2, 8 keeps what was there.
     static const int e[][2] = {{1, 1}, {15, 4}, {150, 4}, {375, 254}, {3750, 254}, {5400, 254}, {15, 4}};
     if (m < 8) {
         d->wex = d->wey = e[m - 1][0];
         d->vex = d->vey = e[m - 1][1];
+        // except with dots y grows upwards
         if (m > 1) d->vey = -d->vey;
     }
     return o;
@@ -2200,6 +2488,7 @@ API(GDI, GetMapMode, "w") {
     return d->map;
 }
 
+// Mode 7: makes the viewport smaller in one direction, so that a unit is as long across as down.
 static void iso(DC *d) {
     if (d->map != 7) return;
     double fx = fabs((double)d->vex / d->wex), fy = fabs((double)d->vey / d->wey);
@@ -2212,6 +2501,8 @@ static void iso(DC *d) {
         d->vey = sg(d->vey) * std::max(1, (int)lround(fx * abs(d->wey)));
 }
 
+// Origins and extents. The results are the old values. Extents can only be changed in the modes 7 and 8, and
+// a scale of 0 is refused.
 API(GDI, SetWindowOrg, "www") {
     D(0);
     u32 o = PT(d->wox, d->woy);
@@ -2288,6 +2579,7 @@ API(GDI, OffsetViewportOrg, "www") {
     return o;
 }
 
+// arguments: multiply x by, divide by, multiply y by, divide by
 API(GDI, ScaleWindowExt, "wwwww") {
     D(0);
     u32 o = PT(d->wex, d->wey);
@@ -2338,6 +2630,8 @@ API(GDI, DPtoLP, "wpw") {
     return 1;
 }
 
+// SaveDC returns how many states are saved now. RestoreDC takes such a number, or a negative one counted from
+// the last (-1); later states are dropped.
 API(GDI, SaveDC, "w") {
     D(0);
     d->saved.push_back(*d);
@@ -2352,6 +2646,7 @@ API(GDI, RestoreDC, "ww") {
     u16 ob = d->hbitmap;
     (DcState &)*d = d->saved[n - 1];
     d->saved.resize(n - 1);
+    // the bitmap has changed back, so the DC draws into another picture
     if (d->mem && d->hbitmap != ob && d->bitmap) {
         d->s = d->bitmap->bmp;
         d->vis = Rgn(Rc{0, 0, d->s->w, d->s->h});
@@ -2363,6 +2658,7 @@ API(GDI, CreateCompatibleDC, "w") {
     u16 h = newDC();
     DC *d = dcs[h];
     d->mem = true;
+    // A new memory DC has a bitmap of one monochrome dot, always the same one.
     static u16 def = 0;
     if (!def) {
         def = blank(1, 1, true);
@@ -2372,8 +2668,9 @@ API(GDI, CreateCompatibleDC, "w") {
     return h;
 }
 
-static u32 dibDc(
-    FP p) { // the DIB driver: a DC that draws into a picture in the memory of the program: header, colours, bits
+// CreateDC("DIB", ...): the DIB driver. A DC that draws into a picture in the memory of the program. p points
+// to header, colors and dots, one after the other. Only 8 bits per dot without compression.
+static u32 dibDc(FP p) {
     if (!HI(p)) return 0;
     int w = (s32)r32(p + 4), h = (s32)r32(p + 8), n = r32(p + 32);
     if (r32(p) < 40 || r16(p + 14) != 8 || r32(p + 16) || w <= 0 || !h || w > 8192 || abs(h) > 8192) {
@@ -2402,6 +2699,7 @@ static u32 dibDc(
     return hd;
 }
 
+// Arguments: driver, device, port, data. There is only the screen, no printer. Its DC draws on the desktop.
 static u32 createDc(Args &a) {
     string n = HI(a[0]) ? upper(gstr(a[0])) : "";
     if (n == "DIB" || n == "DIB.DRV") return dibDc(a[3]);
@@ -2423,6 +2721,7 @@ API(GDI, CreateIC, "pppp") {
 
 API(GDI, DeleteDC, "w") {
     DC *d = dcOf(a[0]);
+    // DCs of windows go back with ReleaseDC
     if (!d || d->hwnd) return 0;
     freeDC(a[0]);
     return 1;
@@ -2432,7 +2731,8 @@ API(GDI, ResetDC, "wp") {
     return a[0];
 }
 
-// the screen has all colours at once; a few games insist on one with 256 and a palette: they are told so. More of them: Palette256=FILE.EXE,FILE.EXE under [One31] in WIN.INI
+// The screen has all colors at once. A few games insist on one with 256 colors and a palette, so they are
+// told that it is one. More of them: Palette256=FILE.EXE,FILE.EXE under [One31] in WIN.INI.
 static bool wants256() {
     static std::map<string, bool> m;
     if (!cur || !cur->mod) return false;
@@ -2444,9 +2744,12 @@ static bool wants256() {
     return m[n] = l.find("," + n + ",") != string::npos;
 }
 
+// What the screen can do, by the numbers of Windows. The number of colors (24) must be positive: Minesweeper
+// turns black and white at -1.
 API(GDI, GetDeviceCaps, "ww") {
     D(0);
     bool mono = d->mem && d->s && d->s->mono;
+    // bits per dot, colors, abilities (100h = palette), size of the palette, reserved colors, bits of color
     if (!mono && wants256()) switch (a[1]) {
         case 12: return 8;
         case 24: return 20;
@@ -2455,6 +2758,10 @@ API(GDI, GetDeviceCaps, "ww") {
         case 106: return 20;
         case 108: return 18;
         }
+    // 0 version 3.10; 2 kind (1 = raster display); 4, 6 size in mm; 8, 10 size in dots; 12 bits per dot; 14
+    // planes; 16 brushes, 18 pens, 20 markers, 22 fonts; 24 colors; 28 curves, 30 lines, 32 polygons, 34
+    // text, 36 clipping, 38 raster: bits for what the driver can do; 40, 42, 44 shape of a dot; 88, 90 dots
+    // per inch.
     switch (a[1]) {
     case 0: return 0x30a;
     case 2: return 1;
@@ -2484,6 +2791,8 @@ API(GDI, GetDeviceCaps, "ww") {
     return 0;
 }
 
+// Printing and printer settings do not exist: Escape and GetEnvironment return 0, StartDoc and the like an
+// error (-1).
 API(GDI, Escape, "wwwpp") {
     return 0;
 }
@@ -2496,6 +2805,7 @@ API(GDI, SetEnvironment, "ppw") {
     return 0;
 }
 
+// a * b / c, rounded. 8000h (-32768) means an error.
 API(GDI, MulDiv, "www") {
     int c0 = a.s(2);
     if (!c0) return 0x8000;
@@ -2530,13 +2840,16 @@ API(GDI, AbortDoc, "w") {
     return -1;
 }
 
-// ---- text
+// ---- Text
+
+// Arguments: DC, x, y, text, length.
 API(GDI, TextOut, "wwwpw") {
     D(0);
     textOut(d, a.s(1), a.s(2), string((char *)gp(a[3], a[4]), a[4]), 0, nullptr, nullptr);
     return 1;
 }
 
+// Arguments: DC, x, y, flags, rectangle, text, length, distances.
 API(GDI, ExtTextOut, "wwwwppwp") {
     D(0);
     Rc r;
@@ -2548,6 +2861,7 @@ API(GDI, ExtTextOut, "wwwwppwp") {
     int n = a[6];
     string s = n ? string((char *)gp(a[5], n), n) : "";
     vector<int> dx;
+    // Turn the distances into dots. Rounding the sum and not each one keeps errors from adding up.
     if (HI(a[7])) {
         s64 sum = 0;
         int last = 0;
@@ -2562,6 +2876,7 @@ API(GDI, ExtTextOut, "wwwwppwp") {
     return 1;
 }
 
+// Width and height of a text in logical units, as one result.
 static u32 extent(DC *d, const string &s) {
     return PT(lw(d, textWidth(d, s) + breaks(d, s)) + (int)s.size() * d->extra, lh(d, fontOf(d)->m.h));
 }
@@ -2579,6 +2894,7 @@ API(GDI, GetTextExtentPoint, "wpwp") {
     return 1;
 }
 
+// TEXTMETRIC, 31 bytes: eight words in logical units, nine bytes, overhang and the dots per inch of the font
 static void putTm(u8 *b, DC *d, const Metrics &m) {
     s16 v[8] = {(s16)lh(d, m.h), (s16)lh(d, m.asc), (s16)lh(d, m.desc), (s16)lh(d, m.il), (s16)lh(d, m.el),
         (s16)lw(d, m.avg), (s16)lw(d, m.max), (s16)m.weight};
@@ -2596,6 +2912,7 @@ API(GDI, GetTextMetrics, "wp") {
     return 1;
 }
 
+// The name of the font that was really chosen. For the two old names a program gets back what it asked for.
 API(GDI, GetTextFace, "wwp") {
     D(0);
     string f = fontOf(d)->m.face;
@@ -2605,6 +2922,7 @@ API(GDI, GetTextFace, "wwp") {
     return f.size();
 }
 
+// a width in logical units that keeps its sign
 static int lw2(DC *d, int v) {
     return v < 0 ? -lw(d, -v) : lw(d, v);
 }
@@ -2616,6 +2934,8 @@ API(GDI, GetCharWidth, "wwwp") {
     return 1;
 }
 
+// Only TrueType: the space before a character, its own width, the space after. Our pictures have a margin, 1
+// dot at the left and 2 at the right.
 API(GDI, GetCharABCWidths, "wwwp") {
     D(0);
     Font *f = fontOf(d);
@@ -2631,11 +2951,16 @@ API(GDI, GetCharABCWidths, "wwwp") {
     return 1;
 }
 
+// Calls the program's function for every font, or for the sizes and styles of one face. The function gets a
+// structure, TEXTMETRIC, type (1 bitmap, 4 TrueType) and the caller's value; it returns 0 to stop.
 static u32 enumFonts(DC *d, const string &face, FP proc, u32 data, bool fam) {
     static u16 seg = galloc(0, 256, 0xffff);
     u32 r = 1;
+    // without a name each face comes only once
     std::set<string> seen;
     auto call = [&](const LogFont &l, const Metrics &m, int type, const string &style) {
+        // At 0 ENUMLOGFONT: LOGFONT (50 bytes), full name (64), style (32). At 160 NEWTEXTMETRIC: TEXTMETRIC
+        // (31 bytes), then flags: 1 italic, 20h bold, 40h regular.
         FP p = mk(seg, 0);
         u8 *q = gp(p, 256);
         memset(q, 0, 256);
@@ -2657,6 +2982,7 @@ static u32 enumFonts(DC *d, const string &face, FP proc, u32 data, bool fam) {
         l.w = x.at(91, 2);
         l.weight = x.at(83, 2);
         l.charset = x.charset();
+        // Pitch in LOGFONT: 1 fixed, 2 variable. In the font's own byte a set lowest bit means variable.
         l.pitch = (x.p[90] & 0xf0) | (x.p[90] & 1 ? 2 : 1);
         l.out = 1;
         l.clip = 2;
@@ -2665,6 +2991,7 @@ static u32 enumFonts(DC *d, const string &face, FP proc, u32 data, bool fam) {
         m.h = x.height();
         if (!call(l, m, 1, "")) return r;
     }
+    // TrueType fonts have no sizes of their own; show them at 36 dots per em.
     for (auto &x : ttFonts()) {
         if (face.empty() ? !seen.insert(upper(x.family)).second : !same(x.family, face)) continue;
         LogFont l;
@@ -2701,6 +3028,7 @@ API(GDI, EnumFontFamilies, "wppp") {
     return enumFonts(d, HI(a[1]) ? gstr(a[1]) : "", a[2], a[3], true);
 }
 
+// Fonts are read at the start and stay, so these only say that all went well.
 API(GDI, AddFontResource, "p") {
     return 1;
 }
@@ -2713,6 +3041,7 @@ API(GDI, CreateScalableFontResource, "wppp") {
     return 0;
 }
 
+// Size of the structure, 3 = TrueType is there and turned on, language 409h (US English).
 API(GDI, GetRasterizerCaps, "pw") {
     w16(a[0], 6);
     w16(a[0] + 2, 3);
@@ -2724,6 +3053,7 @@ API(GDI, GetAspectRatioFilter, "w") {
     return 0;
 }
 
+// Triples of words: first character, second one, distance. Without a buffer the number of pairs.
 API(GDI, GetKerningPairs, "wwp") {
     D(0);
     auto k = ttKern(fontOf(d));
@@ -2737,6 +3067,7 @@ API(GDI, GetKerningPairs, "wwp") {
     return n;
 }
 
+// without a buffer the size that is needed
 API(GDI, GetOutlineTextMetrics, "wwp") {
     D(0);
     Font *f = fontOf(d);
@@ -2750,6 +3081,8 @@ API(GDI, GetOutlineTextMetrics, "wwp") {
     return 1;
 }
 
+// Bytes from the font file. Arguments: DC, table, offset, buffer, length. The tag of the table comes with its
+// first letter in the low byte.
 API(GDI, GetFontData, "wllpl") {
     D(0);
     vector<u8> v = ttTable(fontOf(d), __builtin_bswap32(a[1]));
@@ -2760,17 +3093,20 @@ API(GDI, GetFontData, "wllpl") {
     return n;
 }
 
+// -1: not available
 API(GDI, GetGlyphOutline, "wwwplpp") {
     return -1;
 }
 
-// ---- regions
+// ---- Regions
+
 static u16 newRgn(const Rgn &r) {
     OP o = std::make_shared<Obj>(ORgn);
     o->rgn = r;
     return addObj(o);
 }
 
+// What many functions return: 1 empty, 2 one rectangle, 3 more.
 static u32 cx(const Rgn &r) {
     return r.empty() ? 1 : r.v.size() == 1 ? 2 : 3;
 }
@@ -2788,6 +3124,7 @@ API(GDI, SetRectRgn, "wwwww") {
     return 1;
 }
 
+// The set dots of a mask as a region in the usual form, with bands as in combine().
 static Rgn fromMask(const Mask &m) {
     Rgn o;
     size_t prev = 0, pn = 0;
@@ -2817,6 +3154,7 @@ static Rgn fromMask(const Mask &m) {
     return o;
 }
 
+// An oval or a rounded box as a region. Too large ones come out empty.
 static u16 shapeRgn(Rc r, int ew, int eh) {
     if (r.empty() || r.w() > 4000 || r.h() > 4000) return newRgn({});
     Mask m(r);
@@ -2838,6 +3176,7 @@ API(GDI, CreateRoundRectRgn, "wwwwww") {
     return shapeRgn({a.s(0), a.s(1), a.s(2), a.s(3)}, a.s(4), a.s(5));
 }
 
+// Paints the polygon white into a picture of its own and takes the white dots.
 API(GDI, CreatePolygonRgn, "pww") {
     static std::shared_ptr<Surf> s;
     vector<Pt> p;
@@ -2863,6 +3202,7 @@ API(GDI, CreatePolygonRgn, "pww") {
     return newRgn(fromMask(m));
 }
 
+// result, first, second, operation as in combine(); 5 copies the first
 API(GDI, CombineRgn, "wwww") {
     OP o = obj(a[0], ORgn), p = obj(a[1], ORgn), q = obj(a[2], ORgn);
     if (!o || !p) return 0;
@@ -2899,6 +3239,7 @@ API(GDI, RectInRegion, "wp") {
     return o && o->rgn.hits(getRc(a[1]));
 }
 
+// Coordinates of a region are logical when it is painted, but device units when it clips.
 static void fillRgn(DC *d, const Rgn &r, OP b) {
     for (auto &q : r.v) fillBrush(d, devRc(d, q.l, q.t, q.r, q.b), b);
 }
@@ -2927,6 +3268,8 @@ API(GDI, InvertRgn, "ww") {
     return 1;
 }
 
+// Makes the region smaller by w and h on each side and paints the difference. A region gets smaller when it
+// is intersected with itself moved to both sides; as it shrinks the next step can be longer.
 API(GDI, FrameRgn, "wwwww") {
     D(0);
     OP o = obj(a[1], ORgn), b = obj(a[2], OBrush);
@@ -2946,6 +3289,7 @@ API(GDI, FrameRgn, "wwwww") {
     return 1;
 }
 
+// region 0: no clipping
 API(GDI, SelectClipRgn, "ww") {
     D(0);
     OP o = obj(a[1], ORgn);
@@ -2954,6 +3298,7 @@ API(GDI, SelectClipRgn, "ww") {
     return o ? cx(o->rgn) : 2;
 }
 
+// The clip region, or the visible part if there is none, in device units.
 static Rgn curClip(DC *d) {
     if (d->clipped) return d->clip;
     Rgn r = d->vis;
@@ -2981,10 +3326,12 @@ API(GDI, OffsetClipRgn, "www") {
     return cx(d->clip);
 }
 
+// Does nothing. 2: one rectangle
 API(GDI, ExcludeVisRect, "wwwww") {
     return 2;
 }
 
+// the box in logical units, although clipping works in dots
 API(GDI, GetClipBox, "wp") {
     D(0);
     Rgn r = clipOf(d);
@@ -3009,11 +3356,14 @@ API(GDI, RectVisible, "wp") {
     return clipOf(d).hits(devRc(d, r.l, r.t, r.r, r.b).off(d->ox, d->oy));
 }
 
-// ---- palettes: the screen has true colours, so a palette is only a table
+// ---- Palettes: the screen has all colors, so a palette is only a table
+
+// PALETTEENTRY in memory: red, green, blue, flags. We keep flags << 24 | RRGGBB.
 static u32 pe(FP p) {
     return (u32)r8(p + 3) << 24 | r8(p) << 16 | r8(p + 1) << 8 | r8(p + 2);
 }
 
+// LOGPALETTE: version, number, entries
 API(GDI, CreatePalette, "p") {
     OP o = std::make_shared<Obj>(OPal);
     int n = r16(a[0] + 2);
@@ -3031,6 +3381,8 @@ API(GDI, GetPaletteEntries, "wwwp") {
     return n;
 }
 
+// Arguments: palette, first entry, number, entries. AnimatePalette changes nothing that is already on the
+// screen.
 static u32 setPal(Args &a) {
     OP o = obj(a[0], OPal);
     if (!o) return 0;
@@ -3070,6 +3422,7 @@ API(GDI, GetNearestPaletteIndex, "wl") {
     return bi;
 }
 
+// the 20 colors of Windows, then black
 API(GDI, GetSystemPaletteEntries, "wwwp") {
     OP o = obj(stock[15]);
     if (!HI(a[3])) return 0;
@@ -3077,6 +3430,7 @@ API(GDI, GetSystemPaletteEntries, "wwwp") {
     return a[2];
 }
 
+// 1: the system keeps its 20 colors
 API(GDI, GetSystemPaletteUse, "w") {
     return 1;
 }
@@ -3089,6 +3443,7 @@ API(GDI, UpdateColors, "w") {
     return 0;
 }
 
+// USER's SelectPalette ends here too. The third argument (background palette) makes no difference.
 API(GDI, GDISelectPalette, "www") {
     D(0);
     OP o = obj(a[1], OPal);
@@ -3113,12 +3468,14 @@ API(USER, RealizePalette, "w") {
 
 #include "metafile.h"
 
+// A DC without bringing it up to date.
 DC *rawDc(u16 h) {
     auto it = dcs.find(h);
     return it == dcs.end() ? nullptr : it->second;
-} // without bringing it up to date
+}
 
-// the later variants that store the old value through a pointer
+// The later variants of Windows 3.1, which store the old value through a pointer and return 1. P: which
+// argument the pointer is.
 #define EX(N, S, P)                                                                                          \
     API(GDI, N##Ex, S) {                                                                                     \
         u32 r = GDI_##N(a);                                                                                  \
@@ -3127,11 +3484,13 @@ DC *rawDc(u16 h) {
     }
 
 EX(MoveTo, "wwwp", 3)
-EX(SetWindowOrg, "wwwp", 3) EX(SetWindowExt, "wwwp", 3) EX(SetViewportOrg, "wwwp", 3)
-    EX(SetViewportExt, "wwwp", 3) EX(OffsetWindowOrg, "wwwp", 3) EX(OffsetViewportOrg, "wwwp", 3)
-        EX(GetWindowOrg, "wp", 1) EX(GetWindowExt, "wp", 1) EX(GetViewportOrg, "wp", 1)
-            EX(GetViewportExt, "wp", 1) EX(GetCurrentPosition, "wp", 1) EX(ScaleWindowExt, "wwwwwp", 5)
-                EX(ScaleViewportExt, "wwwwwp", 5) EX(GetBrushOrg, "wp", 1) API(GDI, SetObjectOwner, "ww") {
+
+EX(SetWindowOrg, "wwwp", 3)
+EX(SetWindowExt, "wwwp", 3) EX(SetViewportOrg, "wwwp", 3) EX(SetViewportExt, "wwwp", 3)
+    EX(OffsetWindowOrg, "wwwp", 3) EX(OffsetViewportOrg, "wwwp", 3) EX(GetWindowOrg, "wp", 1)
+        EX(GetWindowExt, "wp", 1) EX(GetViewportOrg, "wp", 1) EX(GetViewportExt, "wp", 1)
+            EX(GetCurrentPosition, "wp", 1) EX(ScaleWindowExt, "wwwwwp", 5) EX(ScaleViewportExt, "wwwwwp", 5)
+                EX(GetBrushOrg, "wp", 1) API(GDI, SetObjectOwner, "ww") {
     return 1;
 }
 
@@ -3139,11 +3498,17 @@ API(GDI, MakeObjectPrivate, "ww") {
     return 0;
 }
 
-// ---- WinG (the documented functions of WING.DLL, which itself reaches into the original GDI's memory)
+// ---- WinG
+
+// The documented functions of WING.DLL, on top of our GDI. The original cannot be used, as it reaches into
+// the memory of Microsoft's GDI. See dibPull for how a picture is shared with a program.
+
+// RGBQUAD
 static u32 rgbq(FP p) {
     return r32(p) & 0xffffff;
 }
 
+// A new color table: work out all dots again and forget the nearest colors.
 static void dibPalette(Surf &s) {
     Dib &d = *s.dib;
     d.near.clear();
@@ -3155,6 +3520,7 @@ API(WING, WinGCreateDC, "") {
     return GDI_CreateCompatibleDC(z);
 }
 
+// The format that we recommend: 8 bits, lines from the bottom. The height is only a sign, 1.
 API(WING, WinGRecommendDIBFormat, "p") {
     FP p = a[0];
     for (int i = 0; i < 40; i += 4) w32(p + i, 0);
@@ -3166,6 +3532,7 @@ API(WING, WinGRecommendDIBFormat, "p") {
     return 1;
 }
 
+// Arguments: DC, header with colors, where to store the pointer to the dots.
 API(WING, WinGCreateBitmap, "wpp") {
     FP p = a[1];
     int w = (s32)r32(p + 4), h = (s32)r32(p + 8);
@@ -3175,6 +3542,7 @@ API(WING, WinGCreateBitmap, "wpp") {
     Dib &d = *s->dib;
     d.down = h < 0;
     d.pitch = (w + 3) & ~3;
+    // 40h: filled with zeros. The owner FFFFh keeps the block when the program ends; the bitmap frees it.
     d.mem = galloc(0x40, d.pitch * abs(h), 0xffff);
     if (!d.mem) return 0;
     u32 n = r32(p + 32);
@@ -3187,6 +3555,7 @@ API(WING, WinGCreateBitmap, "wpp") {
     return bitmapFrom(s);
 }
 
+// The pointer to the dots, and a header if the program wants one.
 API(WING, WinGGetDIBPointer, "wp") {
     OP o = obj(a[0], OBitmap);
     if (!o || !o->bmp->dib) return 0;
@@ -3203,6 +3572,7 @@ API(WING, WinGGetDIBPointer, "wp") {
     return glock(s.dib->mem);
 }
 
+// Arguments: DC, first color, number, colors.
 API(WING, WinGGetDIBColorTable, "wwwp") {
     D(0);
     if (!d->s || !d->s->dib) return 0;
@@ -3225,6 +3595,7 @@ API(WING, WinGSetDIBColorTable, "wwwp") {
     return n;
 }
 
+// 256 colors: the first 10 of Windows, a cube of 6 x 6 x 6 colors, 20 grays, the last 10 of Windows.
 API(WING, WinGCreateHalftonePalette, "") {
     OP o = std::make_shared<Obj>(OPal);
     auto &v = o->pal;
@@ -3241,10 +3612,12 @@ API(WING, WinGCreateHalftonePalette, "") {
     return addObj(o);
 }
 
+// The color itself is enough, since we do not need halftones.
 API(WING, WinGCreateHalftoneBrush, "wlw") {
     return makeBrush(a[1] & 0xffffff);
 }
 
+// plain copies, 00CC0020h = SRCCOPY
 API(WING, WinGStretchBlt, "wwwwwwwwww") {
     D(0);
     return stretch(d, a.s(1), a.s(2), a.s(3), a.s(4), dcOf(a[5]), a.s(6), a.s(7), a.s(8), a.s(9), 0xcc0020);

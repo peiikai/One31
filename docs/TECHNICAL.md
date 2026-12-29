@@ -25,10 +25,13 @@ Tests, all on copies of `DRIVE`: `tools/sweep.sh` (starts and closes every bundl
 `JIT=0` uses the interpreter alone, `CHECK=1` runs every block with both and reports differences (slow), `JITSTATS=1` prints what was translated and which instructions still go to the interpreter.
 `POLL=60` speeds up scripts for programs that never idle (Excel, Access). `TRACE=1` or `2` logs calls, `WATCH=selector` logs each change of a descriptor, `DUMPMEM=file` writes guest memory when it stops.
 
+Each source file starts with what it is for and the rules to know before changing it. For the core start with `src/core/core.h`, for the original one with `src/host.cpp`.
+The layout comes from `.clang-format`: `xcrun clang-format -i src/*.cpp src/*.mm src/*.h src/core/*`.
+
 | File | What |
 |---|---|
 | `src/cpu.*` | 386 interpreter: real mode and ring 3 protected mode, restartable faults; no 387: its instructions do nothing, as on the real chip (Word tests for one), and WIN87EM calculates in software |
-| `src/jit.cpp` | translator from 386 to ARM64 code, block by block; what it cannot do exactly it leaves to the interpreter |
+| `src/jit.cpp` | translator from 386 to ARM64 code; what it cannot do exactly it leaves to the interpreter |
 | `tools/fuzz.cpp` | random programs on both engines |
 | `src/host.cpp` | loader, DOS (INT 21h), DPMI (INT 31h), BIOS, timer, keyboard, real time, test scripts |
 | `src/app.mm` | the Mac window of the original core |

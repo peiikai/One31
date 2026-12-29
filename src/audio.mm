@@ -1,3 +1,14 @@
+// audio.mm: the sound of both modes on the Mac, see audio.h.
+//
+// The way of the sound: the Mac's output device calls pull() when it needs samples, pull() calls render(),
+// and that lets Apple's MIDI synthesizer play and adds the wave streams with mix(). Without a device, and in
+// a test, audioTime() calls render() instead, so that buffers still end at the right time.
+//
+// Threads and locks: `mx` protects the lists (streams, finished buffers, MIDI events), `rx` allows one
+// render() at a time and protects the synthesizer. Take rx before mx, as render() does.
+//
+// All samples inside are 32 bit floats from -1 to 1 at 48000 a second, left and right in arrays of their own.
+
 #include "audio.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <QuartzCore/QuartzCore.h>
@@ -8,8 +19,11 @@
 #include <atomic>
 
 namespace {
+
+// The filter that changes the sample rate: 32 samples long, for 1024 positions between two samples.
 constexpr int Rate = 48000, Taps = 32, Phases = 1024;
 
+// A queued buffer. d: samples left, right, left, right. first, last, loops: as in waveAdd().
 struct Buf {
     std::vector<float> d;
     unsigned id;
@@ -17,6 +31,11 @@ struct Buf {
     int loops;
 };
 
+// A wave stream. step: source samples for one output sample, frac: position between two of
+// them, h: the filter. line: the last samples, each stored twice, so that Taps of them are
+// always in one piece; at: where the next goes. quiet: silent samples since the last real
+// one. q: the buffers, cur the one that plays, pos the frame in it. left: passes of the
+// loop still to play, this one included, 0 outside a loop. vl, vr: volume.
 struct Stream {
     bool used = false, paused = false;
     double step = 0, frac = 0;
@@ -30,29 +49,40 @@ struct Stream {
     float vl = 1, vr = 1;
 };
 
+// A MIDI event. off: when it came, in samples since the device last asked for sound.
 struct Ev {
     int st, a, b;
     double off;
 };
 
 Stream st[16];
+
+// Finished buffers as stream and id, for waveDone().
 std::deque<std::pair<int, unsigned>> done;
 std::vector<Ev> ev;
-std::mutex mx, rx; // mx: the lists, rx: one renderer at a time
+std::mutex mx, rx;
 bool live = false;
 void (*wake)() = nullptr;
+
+// The recording of a test (AUDIO=file.wav) and its length in frames.
 FILE *rec = nullptr;
 unsigned recN = 0;
+
+// users: open devices. lastPull: when the device last asked
+// for sound. lastTime: how far audioTime() has come.
 std::atomic<int> users{0};
 std::atomic<double> lastPull{0};
 double lastTime = -1;
+
+// Volume of the MIDI synthesizer.
 float ml = 1, mr = 1;
 AudioUnit synth = nullptr, out = nullptr;
 double synthAt = 0;
 dispatch_queue_t oq;
 bool running = false;
 
-bool next(Stream &s, float &l, float &r, bool &fin) { // the next source frame
+// The next source frame of a stream, false if there is none. fin becomes true when a buffer is finished.
+bool next(Stream &s, float &l, float &r, bool &fin) {
     while (s.cur < s.q.size()) {
         Buf &b = s.q[s.cur];
         if (b.first && s.pos == 0 && s.left == 0) s.left = std::max(1, b.loops);
@@ -63,7 +93,8 @@ bool next(Stream &s, float &l, float &r, bool &fin) { // the next source frame
             s.played++;
             if (s.pos * 2 < b.d.size()) return true;
         } else if (!b.d.empty())
-            return false; // not reached
+            return false; // not reached: a finished buffer is left at once
+        // The buffer is at its end. In a loop it stays in the list until the last pass.
         bool got = !b.d.empty(), end = b.last;
         s.pos = 0;
         if (s.left > 1) {
@@ -83,13 +114,16 @@ bool next(Stream &s, float &l, float &r, bool &fin) { // the next source frame
     return false;
 }
 
+// Adds all streams to L and R.
 void mix(float *L, float *R, int n) {
     std::lock_guard<std::mutex> g(mx);
     bool fin = false;
     for (auto &s : st)
+        // A stream without buffers goes on until the filter has let out its last samples.
         if (s.used && !s.paused && (!s.q.empty() || s.quiet < Taps))
             for (int i = 0; i < n; i++) {
                 s.frac += s.step;
+                // Fetch the source frames for this output sample, then weigh the last Taps of them.
                 while (s.frac >= 1) {
                     s.frac -= 1;
                     float l = 0, r = 0;
@@ -114,10 +148,12 @@ void mix(float *L, float *R, int n) {
     if (fin && wake) wake();
 }
 
+// Makes n samples: MIDI first, then the streams, then limits the sum and records it.
 void render(float *L, float *R, int n) {
     std::lock_guard<std::mutex> g(rx);
     memset(L, 0, n * 4);
     memset(R, 0, n * 4);
+    // The events since the last time, each at its place in this piece.
     if (synth) {
         std::vector<Ev> e;
         {
@@ -126,6 +162,7 @@ void render(float *L, float *R, int n) {
         }
         for (auto &x : e) MusicDeviceMIDIEvent(synth, x.st, x.a, x.b, (UInt32)std::clamp(x.off, 0., n - 1.));
 
+        // An AudioBufferList with two buffers.
         struct {
             UInt32 n;
             AudioBuffer b[2];
@@ -161,6 +198,7 @@ void render(float *L, float *R, int n) {
     }
 }
 
+// Called by the output device on its own thread. MUTE=1 makes everything as usual but plays silence.
 OSStatus pull(
     void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *b) {
     static const bool mute = getenv("MUTE");
@@ -174,6 +212,7 @@ OSStatus pull(
     return 0;
 }
 
+// Starts one of Apple's audio units with our format: the output device, or the synthesizer.
 AudioUnit unit(OSType type, OSType sub) {
     AudioComponentDescription d = {type, sub, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent k = AudioComponentFindNext(nullptr, &d);
@@ -197,6 +236,7 @@ AudioUnit unit(OSType type, OSType sub) {
     return u;
 }
 
+// Turns the output on or off, as `users` says. Runs on the queue oq.
 void output() {
     bool want = users > 0;
     if (want == running) return;
@@ -218,6 +258,7 @@ void audioInit(bool lv, void (*w)()) {
     live = lv;
     wake = w;
     oq = dispatch_queue_create("sound", DISPATCH_QUEUE_SERIAL);
+    // Leave room for the header, which audioEnd() writes.
     if (const char *f = live ? nullptr : getenv("AUDIO")) {
         rec = fopen(f, "wb");
         char z[44] = {};
@@ -225,16 +266,18 @@ void audioInit(bool lv, void (*w)()) {
     }
 }
 
+// t: the guest's clock in seconds. Renders what has passed since the last call, if nobody else does.
 void audioTime(double t) {
     if (lastTime < 0) lastTime = t;
+    // In the app: the device plays, unless it has not asked for half a second.
     if (live) {
         double c = CACurrentMediaTime();
         if (users <= 0 || c - lastPull < .5) {
             lastTime = t;
             return;
         }
-    } // the device plays
-    else if (!rec) {
+    } else if (!rec) {
+        // In a test without a recording only the ends of the buffers matter.
         bool any = false;
         std::lock_guard<std::mutex> g(mx);
         for (auto &s : st) any |= !s.q.empty();
@@ -255,6 +298,7 @@ void audioTime(double t) {
 void audioEnd() {
     if (out) AudioOutputUnitStop(out);
     if (!rec) return;
+    // The header of a WAV file: stereo, 16 bits, 48000 a second.
     unsigned h[11] = {0x46464952, 36 + recN * 4, 0x45564157, 0x20746d66, 16, 0x20001, Rate, Rate * 4,
         0x100004, 0x61746164, recN * 4};
     fseek(rec, 0, SEEK_SET);
@@ -270,8 +314,9 @@ void audioUse(int d) {
         lastPull = CACurrentMediaTime();
         dispatch_async(oq, ^{ output(); });
     } else
+        // Three seconds later, so that the last notes can ring out.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), oq, ^{ output(); });
-} // the last notes ring out
+}
 
 int waveNew(int rate) {
     std::lock_guard<std::mutex> g(mx);
@@ -281,6 +326,9 @@ int waveNew(int rate) {
             memset(s.line, 0, sizeof s.line);
             s.step = (double)rate / Rate;
             s.h.resize((Phases + 1) * Taps);
+            // The filter: a sinc with a Blackman window. Sounds with a higher rate
+            // than ours lose what is above half of 48000 Hz (cut), otherwise it
+            // would come back as noise. Each set of weights adds up to 1.
             double cut = std::min(1., 1 / s.step) * .94;
             for (int p = 0; p <= Phases; p++) {
                 double sum = 0;
@@ -309,6 +357,7 @@ void waveFree(int s) {
 
 void waveAdd(int s, std::vector<float> d, unsigned id, bool a, bool b, int n) {
     std::lock_guard<std::mutex> g(mx);
+    // An empty buffer gets one silent frame, so that it is finished like any other.
     if (d.empty()) d.resize(2);
     st[s].q.push_back({std::move(d), id, a, b, n});
 }
@@ -328,6 +377,7 @@ void waveReset(int s) {
     x.paused = false;
 }
 
+// Ends the loop after this pass. Buffers of the loop that have been played in it are finished.
 void waveBreak(int s) {
     std::lock_guard<std::mutex> g(mx);
     if (st[s].left > 1) {
@@ -366,6 +416,7 @@ bool waveBusy(int s) {
     return !st[s].q.empty();
 }
 
+// Starts the synthesizer when the first note comes. Not in a test without a recording.
 static bool synthOn() {
     if (!live && !rec) return false;
     static bool tried = false;
@@ -379,6 +430,7 @@ static bool synthOn() {
     return synth;
 }
 
+// TIMING=1 logs each note: time, channel, key.
 void midiSend(int s, int a, int b) {
     static const bool tell = getenv("TIMING");
     if (tell && s >> 4 == 9 && b) fprintf(stderr, "note %.4f %d %d\n", CACurrentMediaTime(), (s & 15) + 1, a);
@@ -394,6 +446,7 @@ void midiSysex(const unsigned char *p, int n) {
     MusicDeviceSysEx(synth, p, n);
 }
 
+// For every channel: pedal up (64), all notes off (123), controllers back (121), pitch in the middle.
 void midiReset() {
     for (int c = 0; c < 16; c++) {
         midiSend(0xb0 | c, 64, 0);

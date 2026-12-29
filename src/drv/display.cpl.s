@@ -1,10 +1,23 @@
-# W31DISP.CPL: "Display" in the Control Panel. Lets the user choose the screen size and the number of
-# colours, writes them to SYSTEM.INI and offers to restart Windows. INT 2Fh AX=3133h is the host's service:
-#   BX=0  CX=3133h if there, AX = number of sizes, DX = chosen size, SI = 1 for millions of colours
-#   BX=1  text of size CX to ES:DI        BX=2  choose size CX, colours DX: AX = 1 if that is a change,
+# W31DISP.CPL: "Display" in the Control Panel of Original Windows Core.
+#
+# Lets the user choose the screen size and the number of colors, writes them to SYSTEM.INI ([one31] screen=,
+# colors=) and offers to restart Windows, since they are only read at the start.
+#
+# INT 2Fh AX=3133h is the host's service (settingsCall in src/host.cpp):
+#   BX=0  CX=3133h if there, AX = number of sizes, DX = chosen size, SI = 1 for millions of colors
+#   BX=1  text of size CX to ES:DI
+#   BX=2  choose size CX, colors DX: AX = 1 if that is a change,
 #         ES:DI = "1024x768", ES:DI+16 = "millions" or "256" for SYSTEM.INI
+#
+# Built by tools/mkdrv.py; the icon and the two dialogs come from tools/cplres.py. Numbers in the dialogs:
+#   1 OK, 2 Cancel, 100 list of sizes, 101 256 colors, 102 millions of colors
+#
+# There is one segment, for code and texts, and no data segment. Variables are on the stack.
+
 .code16
 .intel_syntax noprefix
+
+# A far return that removes n bytes of arguments.
 .macro FRET n
     .byte 0xca
     .word \n
@@ -18,12 +31,16 @@ imp_\mod\()_\ord\()_\@:
     push cs
     push offset \label
 .endm
+
+# The loader calls WEP when the library is removed from memory.
 .globl CPLAPPLET, DLGPROC, ASKPROC, WEP
 WEP:
     mov ax, 1
     FRET 2
 
 # LONG CPlApplet(HWND [bp+16], msg [bp+14], LONG [bp+10], LONG [bp+6])
+# The Control Panel calls this for everything. Values of msg that matter: 1 is it usable, 2 how many items, 8
+# name and icon, 5 the user opened it. The result is in DX:AX; `cwd` fills DX.
 CPLAPPLET:
     push bp
     mov bp, sp
@@ -48,6 +65,7 @@ CPLAPPLET:
     mov sp, bp
     pop bp
     FRET 12
+# CPL_INIT: ask the host whether it is there, and refuse if not. Falls through to the count, which is also 1.
 1:  xor bx, bx
     xor cx, cx
     mov ax, 0x3133
@@ -56,6 +74,8 @@ CPLAPPLET:
     jne 0b
 2:  mov ax, 1
     jmp 9b
+# CPL_NEWINQUIRE: fill the NEWCPLINFO at [bp+6], 242 bytes: size, flags, help context and data (4 bytes each),
+# icon (2), then the three texts, which lie ready at `name`.
 8:  call module                 # fill NEWCPLINFO at [bp+6]
     push ax
     push 0
@@ -77,6 +97,7 @@ CPLAPPLET:
     mov cx, 112                 # name 32, info 64, help file 128
     rep movsw
     jmp 0b
+# CPL_DBLCLK: dialog 1. It returns 2 if the user saved something that differs from before.
 5:  call module
     mov [bp-2], ax
     push ax
@@ -87,6 +108,7 @@ CPLAPPLET:
     API USER, 87                # DialogBox
     cmp ax, 2                   # saved, and different from before
     jne 0b
+    # Then dialog 2 asks whether to restart now.
     push [bp-2]
     push 0
     push 2
@@ -95,6 +117,7 @@ CPLAPPLET:
     API USER, 87
     cmp ax, 1
     jne 0b
+    # ExitWindows(42h, 0) ends Windows with the code 42h; the Mac app sees it and starts again.
     push 0
     push 0x42                   # EW_RESTARTWINDOWS
     push 0
@@ -106,6 +129,8 @@ module:                         # AX = our module handle
     ret
 
 # BOOL dialog(HWND [bp+14], msg [bp+12], WORD [bp+10], LONG [bp+6])
+# The dialog with the settings. Messages: 110h WM_INITDIALOG, 111h WM_COMMAND with the number of the control
+# in [bp+10]. Returns 1 for a message that was handled.
 DLGPROC:
     push bp
     mov bp, sp
@@ -125,6 +150,8 @@ out:
     pop bp
     FRET 10
 init:
+    # Fill the list: ask for the text of each size and add it. BX=0 is asked again in each round, so that at
+    # the end DX and SI hold the current size and colors.
     xor di, di                  # DI = size number
 1:  xor bx, bx
     mov ax, 0x3133
@@ -149,7 +176,8 @@ init:
     pop di
     inc di
     jmp 1b
-2:  add si, 101                 # the radio button of the colours
+# Select the current size (DX) in the list. The button of the colors is number 101 + SI.
+2:  add si, 101
     push si
     push [bp+14]
     push 100
@@ -173,6 +201,7 @@ command:
     je cancel
     cmp ax, 1
     jne no
+    # OK: DX = 1 for millions of colors, CX = number of the size.
     push [bp+14]
     push 102
     API USER, 98                # IsDlgButtonChecked
@@ -192,8 +221,10 @@ command:
     mov bx, 2
     mov ax, 0x3133
     int 0x2f
+    # The host says that nothing has changed: like Cancel.
     or ax, ax
     jz cancel
+    # Write both lines to SYSTEM.INI; the host has put their values at [bp-80] and [bp-64].
     PUSHS section
     PUSHS keysize
     push ss
@@ -210,6 +241,7 @@ command:
     API KERNEL, 129
     mov ax, 2
     jmp end
+# EndDialog with the result: 2 saved, 0 not.
 cancel:
     xor ax, ax
 end:
@@ -218,7 +250,9 @@ end:
     API USER, 88                # EndDialog
     jmp yes
 
-ASKPROC:                        # Restart Now is 1, Later is 2
+# The question of dialog 2. EndDialog returns the number of the button. The jumps go into DLGPROC, whose
+# end fits here too: both procedures save DI last and SI before it, and take the same arguments.
+ASKPROC:
     push bp
     mov bp, sp
     push si
@@ -235,6 +269,7 @@ ASKPROC:                        # Restart Now is 1, Later is 2
     je end
     jmp no
 
+# Texts. The three from `name` on are one block of 224 bytes, copied into NEWCPLINFO.
 modname: .asciz "W31CPL"
 section: .asciz "one31"
 keysize: .asciz "screen"

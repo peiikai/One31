@@ -54,7 +54,8 @@ inline void bringWindow(const std::string &f, int sw, int sh) {
     // Read the four numbers. n becomes the length of their text, which is all that gets replaced below.
     int v[4], n = 0;
     char sep = s.find(',', p) < s.find('\r', p) ? ',' : ' ';
-    if (sscanf(&s[p], sep == ',' ? "%d ,%d ,%d ,%d%n" : "%d %d %d %d%n", v, v + 1, v + 2, v + 3, &n) != 4) return;
+    if (sscanf(&s[p], sep == ',' ? "%d ,%d ,%d ,%d%n" : "%d %d %d %d%n", v, v + 1, v + 2, v + 3, &n) != 4)
+        return;
 
     // Leave a window alone that is already on the screen. Up to 8 pixels outside are fine: the frame of a
     // maximized window lies just past the edge.

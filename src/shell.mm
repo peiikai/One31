@@ -1,4 +1,23 @@
-// What both modes share on the Mac: the C: drive, the mode, the first start, settings, menus and changing from one mode to the other.
+// shell.mm: what both modes share on the Mac. The functions for other files are described in shell.h.
+//
+// Linked into both programs of the app, One31 (app.mm) and One31Core (core/mac.mm). Its parts, in order:
+//   the start      which drive and which mode; the right program takes over
+//   starting again, after a change of mode or drive, or when Windows wants a restart
+//   the window's place, remembered for each mode
+//   leaving        asks Windows to exit and goes on when it has
+//   Setup          the window of the first start: disks, mode, place of the C: drive
+//   Shell          the settings window and the menus
+//
+// The app's preferences hold: drive (path of C:), mode ("one" or "original"), window.one and window.original.
+// A drive on the command line means a test: the window's place is then neither read nor saved, and a change
+// of mode writes no preferences.
+//
+// Environment variables for tests:
+//   FULLTEST=s      full screen on or off after s seconds
+//   SWITCH=s        change of mode after s seconds; SWITCH2, SCRIPT2, SCRIPT3 are for the copy started then
+//   SETTINGSSHOT=f  saves a picture of the settings window
+//   SETUPDISKS=f    first start with these disks; SETUPWHERE, SETUPONE and SETUPSHOT fill in the rest
+
 #include "shell.h"
 #include "leave.h"
 #include "setup.h"
@@ -7,6 +26,15 @@
 #include <thread>
 #include <unistd.h>
 using std::string;
+
+// ---- The start
+
+// mine      the mode of this program
+// drive     C: as a Mac path
+// given     the drive came from the command line: a test
+// leaving   Windows has been asked to exit
+// nextMode  the mode to start when Windows has ended, with nextDrive; -1 is to quit
+// forceLeave   see shellMenus
 static Mode mine;
 static string drive;
 static bool given, leaving;
@@ -14,6 +42,7 @@ static int nextMode = -1;
 static string nextDrive;
 static bool (^forceLeave)();
 
+// Text that is not valid UTF-8 becomes an empty string.
 static NSString *S(const string &s) {
     return @(s.c_str()) ?: @"";
 }
@@ -36,12 +65,14 @@ static NSString *modeAbout(Mode m) {
                : @"Replaces DOS. The original KERNEL, USER and GDI from your disks run on One31’s DOS, DPMI host and drivers.";
 }
 
+// The folder of the app's own files: ~/Library/Application Support/One31
 static string support() {
     return string(NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)
                    .firstObject.UTF8String) +
            "/One31";
 }
 
+// A question with Cancel. True if the user chose `yes`.
 static bool ask(NSString *t, NSString *i, NSString *yes) {
     NSAlert *a = [NSAlert new];
     a.messageText = t;
@@ -60,6 +91,7 @@ static void tell(NSString *t, NSString *i) {
 
 bool shellBegin(int n, char **v, Mode m) {
     mine = m;
+    // Settings first, then the arguments, which win.
     Mode want = [[prefs() stringForKey:@"mode"] isEqual:@"one"] ? Mode::One : Mode::Original;
     NSString *d = [prefs() stringForKey:@"drive"];
     drive = d.length ? d.UTF8String : support() + "/drive_c";
@@ -70,10 +102,13 @@ bool shellBegin(int n, char **v, Mode m) {
         else if (a == "--mode=original")
             want = Mode::Original;
         else if (a[0] != '-' && !given) {
+            // The first argument that is not an option is the drive. The settings then stay as they are.
             drive = a;
             given = true;
         }
-    } // a drive on the command line is a test: the settings stay as they are
+    }
+    // The other program of the app has to run: it replaces this one in the same process. Without a Windows we
+    // stay here, because the setup window comes first and both programs have it.
     if (want != mine && hasWindows(drive)) {
         NSString *p = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
             stringByAppendingPathComponent:want == Mode::One ? @"One31Core" : @"One31"];
@@ -83,11 +118,18 @@ bool shellBegin(int n, char **v, Mode m) {
     return true;
 }
 
+// ---- Starting again
+
+// Opens a new copy of the app in mode m with drive d and ends this one. The copy waits in shellReady until
+// this one has let go of the drive.
 static void openAgain(Mode m, const string &d) {
     NSURL *u = NSBundle.mainBundle.bundleURL;
     NSWorkspaceOpenConfiguration *o = [NSWorkspaceOpenConfiguration configuration];
     o.createsNewApplicationInstance = YES;
     NSString *mode = [@"--mode=" stringByAppendingString:modeKey(m)];
+    // A test passes drive and mode as arguments, and the variables that the next copy needs. SCRIPT2 becomes
+    // its SCRIPT, SCRIPT3 its SCRIPT2. SWITCH is 0 unless SWITCH2 is set, so that it does not change back
+    // forever.
     if (given) {
         o.arguments = @[ S(d), mode ];
         NSMutableDictionary *e = [NSMutableDictionary new];
@@ -109,6 +151,8 @@ static void openAgain(Mode m, const string &d) {
     [NSWorkspace.sharedWorkspace openApplicationAtURL:u
                                         configuration:o
                                     completionHandler:^(NSRunningApplication *r, NSError *e) {
+                                        // _exit: no destructors, because the thread of Windows may still be
+                                        // running.
                                         dispatch_async(dispatch_get_main_queue(), ^{
                                             if (e)
                                                 tell(@"One31 could not start again",
@@ -119,6 +163,7 @@ static void openAgain(Mode m, const string &d) {
                                     }];
 }
 
+// ---- The window's place
 static NSString *placeKey() {
     return [@"window." stringByAppendingString:modeKey(mine)];
 }
@@ -132,7 +177,9 @@ Place shellPlace() {
     p.sw = [d[@"sw"] intValue];
     p.sh = [d[@"sh"] intValue];
     NSRect f = NSRectFromString([d[@"frame"] isKindOfClass:NSString.class] ? d[@"frame"] : @"");
+    // Too small to be a real window: only the other values are used.
     if (f.size.width < 200 || f.size.height < 150) return p;
+    // The screen that shows most of it, or the main screen if that one is gone.
     NSScreen *best = NSScreen.mainScreen;
     CGFloat most = 0;
     for (NSScreen *s in NSScreen.screens) {
@@ -142,6 +189,7 @@ Place shellPlace() {
             best = s;
         }
     }
+    // Not larger than this screen without menu bar and Dock, and completely on it.
     NSRect v = best.visibleFrame;
     f.size.width = MIN(f.size.width, v.size.width);
     f.size.height = MIN(f.size.height, v.size.height);
@@ -177,12 +225,18 @@ void shellEnded() {
     }
 }
 
+// ---- Leaving
+
+// A program said no to the exit, for example by Cancel in "save changes?".
 static void refused() {
     nextMode = -1;
     leaving = false;
     fprintf(stderr, "Windows goes on\n");
 }
 
+// The friendly way: leave.h passes the wish to our helper in Windows, W31CTL.EXE, which calls ExitWindows. A
+// timer then watches for a refusal. If Windows does exit, shellEnded is called.
+// The hard way, when the helper does not answer or the user asks a second time: forceLeave.
 void shellLeave() {
     if (leaveReady() && !leaving) {
         leaving = true;
@@ -199,6 +253,7 @@ void shellLeave() {
                                           }];
         return;
     }
+    // The user does not want to force it. A friendly exit that is still going on keeps its next mode.
     if (forceLeave && !forceLeave() && !leaving) nextMode = -1;
 }
 
@@ -208,7 +263,10 @@ static void change(Mode m, const string &d) {
     shellLeave();
 }
 
-// ---- the first start: from the user's disks to a C: drive
+// ---- The first start: from the user's disks to a C: drive
+
+// The field in the setup window that takes files and folders from the Finder. got: receives them. over: the
+// mouse holds something above it.
 @interface Drop : NSView {
 @public
     void (^got)(NSArray<NSURL *> *);
@@ -250,6 +308,15 @@ static void change(Mode m, const string &d) {
 }
 
 @end
+
+// The setup window. Its coordinates count from the lower left corner, in points.
+//
+// list, state, place   added disks, progress or problem, path of the C: drive
+// go, pick, other      Set Up, Choose Disks, Use an Existing C: Drive
+// where, core          Change (the place of the drive), the two modes
+// moved                the user chose another place for the drive
+// names                file names of what was added, for `list`
+// done                 called when there is a Windows to start
 @interface Setup : NSObject <NSWindowDelegate> {
 @public
     NSWindow *win;
@@ -262,10 +329,13 @@ static void change(Mode m, const string &d) {
     void (^done)();
 }
 @end
+
+// disks: everything read so far. busy: the installation is running, so nothing may change.
 static Disks disks;
 static bool busy;
 @implementation Setup
 
+// Adds a text. Sizes over 14 are headings and bold.
 - (NSTextField *)label:(NSString *)t at:(NSRect)r size:(CGFloat)z {
     NSTextField *f = [NSTextField wrappingLabelWithString:t];
     f.frame = r;
@@ -314,6 +384,7 @@ static bool busy;
     [win.contentView addSubview:bar];
     [self label:@"Which core do you prefer?" at:NSMakeRect(24, 264, 512, 18) size:13].font =
         [NSFont boldSystemFontOfSize:13];
+    // The two modes, each with a line of explanation. The button's tag is the Mode.
     for (int i = 0; i < 2; i++) {
         int y = 238 - i * 58;
         core[i] = [NSButton radioButtonWithTitle:modeName((Mode)i) target:self action:@selector(choice:)];
@@ -350,9 +421,11 @@ static bool busy;
     for (int i = 0; i < 2; i++) core[i].state = i == b.tag ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
+// Reads disks, or folders of them, and shows what is still missing. An empty list only updates the text.
 - (void)take:(NSArray<NSURL *> *)u {
     if (busy) return;
     NSString *bad = nil;
+    // In the order of the Finder: disk2 before disk10.
     for (NSURL *x in [u sortedArrayUsingComparator:^(
              NSURL *a, NSURL *b) { return [a.path localizedStandardCompare:b.path]; }]) {
         string w = disks.add(x.path.UTF8String);
@@ -385,6 +458,7 @@ static bool busy;
               }];
 }
 
+// Uses a C: drive that already has a Windows. Nothing is installed.
 - (void)existing:(id)s {
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.canChooseDirectories = YES;
@@ -409,11 +483,13 @@ static bool busy;
     place.toolTip = S(drive);
 }
 
+// Shows a problem in red.
 - (void)wrong:(NSString *)t {
     state.stringValue = t;
     state.textColor = NSColor.systemRedColor;
 }
 
+// Lets the user choose another folder for the C: drive.
 - (void)move:(id)s {
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.canChooseDirectories = p.canCreateDirectories = YES;
@@ -426,6 +502,7 @@ static bool busy;
               }];
 }
 
+// Checks folder d and makes d/drive_c the C: drive. An empty drive_c may be there already.
 - (void)moveTo:(NSString *)d {
     NSFileManager *m = NSFileManager.defaultManager;
     NSString *to = [d stringByAppendingPathComponent:@"drive_c"];
@@ -446,9 +523,11 @@ static bool busy;
     drive = to.fileSystemRepresentation;
     moved = true;
     [self showPlace];
+    // Replaces an earlier error message by the state of the disks.
     [self take:@[]];
 }
 
+// Installs on another thread, because it takes seconds and runs Windows once. The window shows the progress.
 - (void)install:(id)s {
     busy = true;
     go.enabled = pick.enabled = other.enabled = where.enabled = core[0].enabled = core[1].enabled = NO;
@@ -471,6 +550,7 @@ static bool busy;
         } catch (std::exception &x) {
             w = string("Setup failed: ") + x.what() + ".";
         }
+        // Done: on to Windows, or the message and all buttons back for another try.
         dispatch_async(dispatch_get_main_queue(), ^{
             busy = false;
             if (w.empty()) {
@@ -492,11 +572,13 @@ static bool busy;
     done();
 }
 
+// Closing the setup window ends the app, except in the middle of an installation.
 - (BOOL)windowShouldClose:(NSWindow *)w {
     if (busy) return NO;
     _exit(0);
 }
 
+// Saves a picture of the window, for tests.
 - (void)picture:(NSString *)f {
     NSView *v = win.contentView.superview;
     NSBitmapImageRep *r = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
@@ -506,7 +588,9 @@ static bool busy;
 
 @end
 
-// ---- settings and menus
+// ---- Settings and menus
+
+// Target of our menu items and of the settings window. radio: the two modes.
 @interface Shell : NSObject <NSMenuItemValidation> {
     NSWindow *win;
     NSButton *radio[2];
@@ -515,6 +599,7 @@ static bool busy;
 static Shell *shell;
 @implementation Shell
 
+// A click on a mode, in the menu or in the settings. The tag is the Mode.
 - (void)mode:(id)s {
     Mode m = (Mode)[s tag];
     if (m != mine &&
@@ -525,6 +610,7 @@ static Shell *shell;
     [self marks];
 }
 
+// Shows the mode that is running, also after the user canceled the question.
 - (void)marks {
     for (int i = 0; i < 2; i++)
         radio[i].state = i == (int)mine ? NSControlStateValueOn : NSControlStateValueOff;
@@ -534,6 +620,7 @@ static Shell *shell;
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:S(drive)]];
 }
 
+// Changes to a drive that has a Windows already, in the same mode.
 - (void)otherDrive:(id)s {
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.canChooseDirectories = YES;
@@ -550,6 +637,7 @@ static Shell *shell;
         change(mine, d);
 }
 
+// Opens the settings window, made at the first use.
 - (void)settings:(id)s {
     if (!win) {
         win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 480, 300)
@@ -597,6 +685,7 @@ static Shell *shell;
     }
 }
 
+// A plain quit: forget a change of mode that was still waiting.
 - (void)quit:(id)s {
     nextMode = -1;
     shellLeave();
@@ -609,10 +698,12 @@ static Shell *shell;
 
 @end
 
+// ---- The functions of shell.h, continued
 void shellMenus(NSMenu *bar, bool (^force)()) {
     forceLeave = force;
     shell = [Shell new];
     NSMenu *m = [NSMenu new], *k = [[NSMenu alloc] initWithTitle:@"Mode"];
+    // The first menu gets the name of the app from macOS.
     [bar addItemWithTitle:@"" action:nil keyEquivalent:@""].submenu = m;
     [bar addItemWithTitle:@"Mode" action:nil keyEquivalent:@""].submenu = k;
     auto add = [](NSMenu *q, NSString *t, SEL a, NSString *key) {
@@ -629,20 +720,24 @@ void shellMenus(NSMenu *bar, bool (^force)()) {
     [m addItem:NSMenuItem.separatorItem];
     add(m, @"Quit One31", @selector(quit:), @"q");
     for (Mode x : {Mode::Original, Mode::One}) add(k, modeName(x), @selector(mode:), @"").tag = (int)x;
+    // Two tests; see the top of this file.
     if (const char *t = getenv("FULLTEST"))
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, atof(t) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             for (NSWindow *w in NSApp.windows)
                 if (w.visible && w.styleMask & NSWindowStyleMaskResizable) [w toggleFullScreen:nil];
-        }); // a test
+        });
     if (const char *t = getenv("SWITCH"); t && atof(t) > 0)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, atof(t) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (getenv("SETTINGSSHOT")) [shell settings:nil];
             change(mine == Mode::One ? Mode::Original : Mode::One, drive);
         });
-} // a test: change the mode after so many seconds
+}
 
 void shellReady(void (^start)(const string &)) {
+    // go: takes the drive, opens the log, brings the drive up to date and starts Windows.
     void (^go)() = ^{
+        // Two copies on one drive would spoil its files. The lock lasts until this process ends, so the file
+        // stays open. After a change of mode the old copy may still be ending: wait up to 10 seconds.
         int f = open(drive.c_str(), O_RDONLY);
         for (int i = 0; f >= 0 && flock(f, LOCK_EX | LOCK_NB); i++) {
             if (i == 100) {
@@ -650,7 +745,8 @@ void shellReady(void (^start)(const string &)) {
                 _exit(1);
             }
             usleep(100000);
-        } // kept until the end: two at a time would spoil the files
+        }
+        // All messages go to One31.log next to the drive.
         if (freopen((drive + "/../One31.log").c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IOLBF, 0);
         prepareDrive(drive);
         start(drive);
@@ -659,8 +755,10 @@ void shellReady(void (^start)(const string &)) {
         go();
         return;
     }
+    // No Windows yet: the setup window comes first.
     static Setup *s;
     s = [Setup new];
+    // After the setup. If the other mode was chosen, the other program has to run.
     s->done = ^{
         if (s->moved && !given) [prefs() setObject:S(drive) forKey:@"drive"];
         Mode m = s->core[1].state == NSControlStateValueOn ? Mode::One : Mode::Original;
@@ -672,6 +770,7 @@ void shellReady(void (^start)(const string &)) {
         go();
     };
     [s open];
+    // A test of the setup; see the top of this file.
     if (const char *d = getenv("SETUPDISKS")) {
         [s take:@[ [NSURL fileURLWithPath:@(d)] ]];
         if (const char *w = getenv("SETUPWHERE")) [s moveTo:@(w)];
@@ -683,4 +782,4 @@ void shellReady(void (^start)(const string &)) {
             });
         if (getenv("SETUPONE")) [s choice:s->core[1]];
     }
-} // a test
+}

@@ -23,3 +23,4 @@ AlignAfterOpenBracket: DontAlign
 ContinuationIndentWidth: 4
 Cpp11BracedListStyle: true
 BreakStringLiterals: false
+StatementMacros: [USR]

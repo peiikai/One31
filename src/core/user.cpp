@@ -1,18 +1,49 @@
-// Windows, messages, painting, input.
+// user.cpp: the window manager of our core. Windows, messages, painting, input, icons, clipboard.
+//
+// Controls, menus and dialogs are in controls.cpp and menu.cpp, shared declarations in user.h, the Mac's side
+// in mac.mm. The file has two halves:
+//
+//   1. The window manager itself, as C++ functions (setPos, sendMsg, getMsg, ...).
+//   2. "==== the functions": what programs call. API(USER, Name, "wwl") defines one of them; the letters are
+//      the types of the arguments (w word, l long, p pointer), a[0], a[1], ... their values and a.s(i) the
+//      value with its sign.
+//
+// How the parts work together:
+//   - The Mac posts raw events. pumpInput gives them to the queue of a program (TaskUser::hw), and hwMsg
+//     turns them into messages when that program asks for one.
+//   - Programs take turns, as in Windows 3.1: another one runs only while this one waits or yields
+//     (switchTasks).
+//   - A window on the desktop owns a picture (Wnd::surf), and children draw into the picture of the window
+//     they are in. present() hands the pictures to the Mac. So a window that is uncovered needs no WM_PAINT.
+//   - The regions of a DC are worked out again when `layout` has changed.
+//
+// Before changing anything: each message may run the program's code, which may destroy the window. After a
+// sendMsg use the Wnd only if W(handle) still finds it. The order of the messages matters to programs.
+//
+// Colors are 00BBGGRR where Windows passes them and 00RRGGBB in a picture.
+
 #include "user.h"
 #include <cmath>
 #include <functional>
 Task *idleTaskOf();
 void appError(const string &title, const string &text);
+
+// ---- State
 Wnd *desk, *active, *focus, *capture;
 u32 layout = 1;
 int mouseX, mouseY, scrW = 1024, scrH = 768;
 u8 keys[256];
+
+// The keys as they are now, for GetAsyncKeyState. `keys` follows more slowly, with the messages a program
+// takes.
 static u8 async[256];
 static std::map<u16, Wnd *> wnds;
 static vector<Cls *> classes;
+
+// Handles grow in steps of 4; 100h is the desktop.
 u16 hwndNext = 0x400;
 
+// A message sent to a window of another program. It lies on the sender's stack until `done`; r is the answer.
 struct Sent {
     u16 h, msg, wp;
     u32 lp, r = 0;
@@ -20,6 +51,7 @@ struct Sent {
     Task *from;
 };
 
+// ms: the interval. next: when it is due, in msNow() time. sys: made by SetSystemTimer.
 struct Timer {
     u16 h, id;
     int ms;
@@ -29,6 +61,7 @@ struct Timer {
     bool sys;
 };
 
+// type is the WH_ number, t the program it belongs to (nullptr: all), h our handle for the newer functions.
 struct Hook {
     int type;
     FP proc;
@@ -36,6 +69,9 @@ struct Hook {
     u16 h;
 };
 
+// The queues of one program: posted messages, raw input, messages sent by others. `doing` are the sent
+// messages it is working on right now. quit and code come from PostQuitMessage. last: for GetMessagePos and
+// GetMessageTime.
 struct TaskUser {
     std::deque<Msg> posted, hw;
     std::deque<Sent *> sent;
@@ -53,6 +89,7 @@ static Wnd *sysModal;
 static u16 curCursor;
 static int cursorShow = 0;
 
+// ---- Windows and their handles
 Wnd *W(u16 h) {
     auto it = wnds.find(h);
     return it == wnds.end() ? nullptr : it->second;
@@ -63,6 +100,7 @@ Wnd *topOf(Wnd *w) {
     return w;
 }
 
+// The window and all its parents are shown and no parent is an icon.
 bool reallyVisible(Wnd *w) {
     for (; w && w != desk; w = w->parent) {
         if (!w->vis()) return false;
@@ -77,6 +115,7 @@ bool isDesc(Wnd *w, Wnd *p) {
     return false;
 }
 
+// Room on the program's stack, for structures passed to it. The stack pointer stays even.
 Stack::Stack(int n) {
     old = c.w(SP);
     c.w(SP) = (old - n) & ~1;
@@ -88,9 +127,14 @@ Stack::~Stack() {
     c.w(SP) = old;
 }
 
-// ---- colours, sizes, pictures of the system
+// ---- Colors, sizes, pictures of the system
+//
+// The 21 colors of GetSysColor (COLOR_SCROLLBAR is 0) as 00BBGGRR. userInit reads the user's own from
+// WIN.INI.
 static u32 cols[21] = {0xc0c0c0, 0xc0c0c0, 0x800000, 0xffffff, 0xffffff, 0xffffff, 0, 0, 0, 0xffffff,
     0xc0c0c0, 0xc0c0c0, 0xffffff, 0x800000, 0xffffff, 0xc0c0c0, 0x808080, 0x808080, 0, 0, 0xffffff};
+
+// Their brushes, made when first needed. They count as stock objects, so no program can delete them.
 static u16 colBr[21];
 
 u32 sysColor(int i) {
@@ -106,6 +150,9 @@ u16 sysBrush(int i) {
     return colBr[i];
 }
 
+// GetSystemMetrics. Some of the numbers: 0, 1 screen; 2, 3 scroll bars; 4 caption with its line; 11, 12
+// icons; 15 menu bar; 16, 17 client area of a full size window; 28, 29 smallest window; 32, 33 frame; 38, 39
+// icon grid.
 int metric(int i) {
     static const int v[43] = {0, 0, 17, 17, 20, 1, 1, 4, 4, 17, 17, 32, 32, 32, 32, 18, 0, 0, 0, 1, 17, 17, 0,
         0, 0, 0, 0, 0, 102, 26, 18, 18, 4, 4, 102, 26, 4, 4, 75, 72, 0, 0, 0};
@@ -116,6 +163,7 @@ int metric(int i) {
     return i >= 0 && i < 43 ? v[i] : 0;
 }
 
+// A bitmap resource (type 2) of the display driver.
 Surf *oem(int id) {
     static std::map<int, std::shared_ptr<Surf>> m;
     auto it = m.find(id);
@@ -128,6 +176,8 @@ Surf *oem(int id) {
 void rest(int ms);
 bool sysSound(const char *name, bool wait);
 
+// kind as in MessageBeep: 10h hand, 20h question, 30h exclamation, 40h asterisk. The sounds are in [sounds]
+// of WIN.INI; without one the Mac beeps.
 void beep(int kind) {
     static const char *n[] = {
         "SystemDefault", "SystemHand", "SystemQuestion", "SystemExclamation", "SystemAsterisk"};
@@ -135,6 +185,8 @@ void beep(int kind) {
     if (!sysSound(n[k > 4 ? 0 : k], false)) hostBeep();
 }
 
+// The dotted frame of the control with the focus. It is drawn with XOR (5Ah is PATINVERT), so drawing it
+// twice removes it. The brush is a checkerboard of 8 x 8 pixels.
 void drawFocus(DC *d, Rc r) {
     static OP b;
     if (!b) {
@@ -155,12 +207,17 @@ void drawFocus(DC *d, Rc r) {
     d->bk = k;
 }
 
-// ---- visible regions and DCs. kind: 1 client area, 2 whole window, +4 clipped by the children, +8 only the update region
+// ---- Visible regions and DCs
+//
+// The part of a window that can be seen, on the screen. kind: 1 client area, 2 whole window, +4 without the
+// children even if the style does not ask for it, +8 with the children even if the style takes them out.
+// Windows on the desktop do not hide each other here, because each has its own picture.
 Rgn visRgn(Wnd *w, int kind) {
     if (!reallyVisible(w)) return {};
     if (w == desk) return Rgn(w->wr);
     bool nc = (kind & 3) == 2;
     Rgn r(nc || w->iconic() ? w->wr : isect(w->cr, w->wr));
+    // Cut at the client area of each parent and, with WS_CLIPSIBLINGS, by the windows in front.
     for (Wnd *p = w; p->parent && p->parent != desk; p = p->parent) {
         r = combine(r, Rgn(p->parent->cr), 1);
         if (p->style & WsClipSib)
@@ -175,10 +232,13 @@ Rgn visRgn(Wnd *w, int kind) {
     return r;
 }
 
+// Brings a DC of a window up to date. GDI calls it before each use. ox, oy: the DC's point 0,0 in the
+// picture of the top window; vis: the visible region there.
 void userDc(DC *d) {
     if (d->ver == layout) return;
     Wnd *w = W(d->hwnd);
     if (!w) {
+        // The window is gone: the DC draws nowhere.
         d->vis = {};
         return;
     }
@@ -189,10 +249,12 @@ void userDc(DC *d) {
     d->ox = (nc ? w->wr.l : w->cr.l) - t->wr.l;
     d->oy = (nc ? w->wr.t : w->cr.t) - t->wr.t;
     d->vis = visRgn(w, d->kind);
+    // Between BeginPaint and EndPaint only the update region can be drawn.
     if (d->limited) d->vis = combine(d->vis, d->lim, 1);
     d->vis.move(-t->wr.l, -t->wr.t);
 }
 
+// The DC's origin on the screen instead of in the picture.
 void userOrg(DC *d, int &x, int &y) {
     Wnd *w = W(d->hwnd);
     if (w && w != desk) {
@@ -202,6 +264,7 @@ void userOrg(DC *d, int &x, int &y) {
     }
 }
 
+// CS_OWNDC (20h) and CS_CLASSDC (40h) both keep one DC for each window.
 u16 getDC(Wnd *w, int kind) {
     if (!w) w = desk;
     if (kind == 1 && w->ownDC) return w->ownDC;
@@ -213,7 +276,7 @@ u16 getDC(Wnd *w, int kind) {
     d->kind = kind;
     if (kind == 1 && w->cls && (w->cls->style & 0x60)) w->ownDC = h;
     return h;
-} // CS_OWNDC, CS_CLASSDC
+}
 
 void releaseDC(u16 h) {
     DC *d = dcOf(h);
@@ -223,9 +286,12 @@ void releaseDC(u16 h) {
     freeDC(h);
 }
 
-// ---- sending and posting
+// ---- Sending and posting
+
+// The thunk of DefWindowProc, which takes over the windows of a program that has ended.
 static FP nativeDef;
 
+// Calls a window procedure. The words are in the order in which they are pushed.
 static u32 callWnd(FP proc, Wnd *w, u16 msg, u16 wp, u32 lp) {
     return callProc(proc, {w->h, msg, wp, HI(lp), LO(lp)}, w->inst ? w->inst : cur->inst, true);
 }
@@ -233,6 +299,7 @@ static u32 callWnd(FP proc, Wnd *w, u16 msg, u16 wp, u32 lp) {
 static void pumpInput();
 static int nextTimer();
 
+// Works on the messages that other programs have sent to this one.
 static void answerSent() {
     TaskUser *u = cur->u;
     while (!u->sent.empty()) {
@@ -247,17 +314,21 @@ static void answerSent() {
     }
 }
 
+// The same for Yield and the like in kernel.cpp.
 void pumpSent() {
     if (cur->u) answerSent();
 }
 
+// The newest hook of this type for the running program, or 0. Types: -1 dialogs and menus, 2 keyboard,
+// 3 GetMessage, 4 SendMessage, 5 CBT, 6 dialogs and menus of all programs.
 static FP hookOf(int type) {
     for (size_t i = hooks.size(); i--;)
         if (hooks[i].type == type && (!hooks[i].t || hooks[i].t == cur)) return hooks[i].proc;
     return 0;
 }
 
-// the CBT hook (CTL3D uses it to find new dialogs): 3 a window is made, 4 destroyed, 5 activated, 9 gets the focus; true: the hook says no
+// The CBT hook (CTL3D uses it to find new dialogs). code: 3 a window is made, 4 destroyed, 5 activated, 9
+// gets the focus. true: the hook says no.
 static bool cbt(int code, u16 wp, u32 lp) {
     FP hk = hookOf(5);
     return hk && LO(callProc(hk, {(u16)code, wp, HI(lp), LO(lp)}, cur->inst));
@@ -266,6 +337,8 @@ static bool cbt(int code, u16 wp, u32 lp) {
 u32 sendMsg(Wnd *w, u16 msg, u16 wp, u32 lp) {
     if (!w || w->dead) return 0;
     if (trace > 2) lg("send %04x %04x %04x %08x", w->h, msg, wp, lp);
+    // Our own window: call the procedure at once. A WH_CALLWNDPROC hook sees the message first and may
+    // change it. Its structure is lParam, wParam, message, window.
     if (w->task == cur || !w->task || w->task->dead) {
         if (FP hk = hookOf(4)) {
             Stack s(10);
@@ -282,6 +355,7 @@ u32 sendMsg(Wnd *w, u16 msg, u16 wp, u32 lp) {
         return callWnd(w->proc, w, msg, wp, lp);
     }
     if (!w->task->u) return 0;
+    // Another program's window: queue the message and let the others run until the answer is there.
     Sent s{w->h, msg, wp, lp};
     s.from = cur;
     Task *t = w->task;
@@ -291,6 +365,7 @@ u32 sendMsg(Wnd *w, u16 msg, u16 wp, u32 lp) {
         if (t->dead || std::find(allTasks().begin(), allTasks().end(), t) == allTasks().end()) return 0;
         cur->ready = false;
         if (!switchTasks() && !s.done) {
+            // Nobody has work. The other program may be waiting for us, so answer what it sent.
             answerSent();
             auto &wq = t->u->sent;
             if (std::find(wq.begin(), wq.end(), &s) == wq.end()) {
@@ -300,6 +375,7 @@ u32 sendMsg(Wnd *w, u16 msg, u16 wp, u32 lp) {
                 rest(10);
                 continue;
             } /* it is at work on it, maybe asking the user: input goes on */
+            // Not even started after 5 seconds: give up.
             if (msNow() - t0 > 5000) {
                 lg("message %04x to another program: no answer", msg);
                 auto &q = t->u->sent;
@@ -323,6 +399,7 @@ void postMsg(u16 h, u16 msg, u16 wp, u32 lp) {
     auto put = [&](Task *t, u16 hw) {
         if (t && t->u) t->u->posted.push_back({hw, msg, wp, lp, msNow(), (s16)mouseX, (s16)mouseY});
     };
+    // HWND_BROADCAST goes to the top windows.
     if (h == 0xffff) {
         for (Wnd *w : vector<Wnd *>(desk->kids))
             if (!(w->style & WsChild)) put(w->task, w->h);
@@ -335,7 +412,10 @@ void postMsg(u16 h, u16 msg, u16 wp, u32 lp) {
     if (Wnd *w = W(h)) put(w->task, h);
 }
 
-// ---- painting
+// ---- Painting
+//
+// Adds to the update region. v is the part that belongs to the window, `all` the same with the parts that its
+// children cover: that goes on to the children.
 void invalidate(Wnd *w, const Rgn *r, bool erase, bool kids) {
     if (!reallyVisible(w) || w == desk) return;
     Rgn v = visRgn(w, 1), all = visRgn(w, 1 | 8);
@@ -352,17 +432,19 @@ void invalidate(Wnd *w, const Rgn *r, bool erase, bool kids) {
         for (Wnd *k : w->kids)
             if (k->vis() && all.hits(k->wr)) {
                 Rgn q = combine(all, Rgn(k->wr), 1);
+                // Part of the child's frame is hit too.
                 if (!(q.box() == isect(q.box(), k->cr))) k->ncp = true;
                 invalidate(k, r ? &q : nullptr, true, true);
             }
 }
 
+// The frame of a child, after its parent has painted.
 static void ncNow(Wnd *w) {
     if (w->ncp) {
         w->ncp = false;
         if (!w->iconic()) sendMsg(w, WM_NCPAINT, 1);
     }
-} // the frame of a child, after its parent has painted
+}
 
 static void validate(Wnd *w, const Rgn *r) {
     if (!r)
@@ -372,6 +454,8 @@ static void validate(Wnd *w, const Rgn *r) {
     if (w->upd.empty()) w->erase = false;
 }
 
+// The next window of program t with something to paint, parents before their children. act: paint due frames
+// on the way; without it such a window counts as one with work.
 static Wnd *paintNext(Wnd *w, Task *t, bool act = false) {
     if (!w->vis()) return nullptr;
     if (w->task == t) {
@@ -387,6 +471,7 @@ static Wnd *paintNext(Wnd *w, Task *t, bool act = false) {
     return nullptr;
 }
 
+// A window that does not erase its background stays marked, and BeginPaint tells it so (fErase).
 static void sendErase(Wnd *w, u16 hdc) {
     w->erase = false;
     if (w->iconic() && w->cls->icon)
@@ -395,6 +480,7 @@ static void sendErase(Wnd *w, u16 hdc) {
         w->erase = true;
 }
 
+// ---- The caret: there is one for all programs. It is drawn by inverting, or with a bitmap by XOR.
 static Wnd *caretWnd;
 static int caretX, caretY, caretW, caretH, caretHide = 0;
 static bool caretOn = false;
@@ -408,6 +494,7 @@ static void caretDraw(bool on) {
     DC *d = dcOf(h);
     DcState s;
     if (d) {
+        // It must show whatever clip region the program has set.
         bool cl = d->clipped;
         d->clipped = false;
         Rc r{caretX, caretY, caretX + caretW, caretY + caretH};
@@ -425,6 +512,7 @@ void showCaret(bool on) {
     if (on) {
         if (caretHide) caretHide--;
         if (!caretHide) {
+            // The blink rate: 530 ms on, 530 ms off.
             caretNext = msNow() + 530;
             caretDraw(true);
         }
@@ -434,6 +522,7 @@ void showCaret(bool on) {
     }
 }
 
+// BeginPaint: r becomes the rectangle to paint, in client coordinates.
 u16 beginPaint(Wnd *w, Rc &r) {
     ncNow(w);
     if (caretWnd == w) showCaret(false);
@@ -441,6 +530,7 @@ u16 beginPaint(Wnd *w, Rc &r) {
     if (h == w->ownDC && false) {}
     extern DC *rawDc(u16);
     DC *d = rawDc(h);
+    // Drawing is limited to the update region, which is empty from here on. ver = 0 makes userDc run again.
     d->lim = w->upd;
     d->limited = true;
     d->ver = 0;
@@ -450,6 +540,7 @@ u16 beginPaint(Wnd *w, Rc &r) {
     w->erase = false;
     if (er) {
         sendErase(w, h);
+        // The background went over the children too, so they must paint again.
         if (!(w->style & WsClipKids) && !w->iconic())
             for (Wnd *k : w->kids)
                 if (k->vis() && u.hits(k->wr)) {
@@ -474,6 +565,7 @@ void endPaint(Wnd *w, u16 h) {
     if (caretWnd == w) showCaret(true);
 }
 
+// Paints at once, with all children. The list of children is copied, because painting may change it.
 void updateWindow(Wnd *w) {
     if (!w || !reallyVisible(w)) return;
     u16 h = w->h;
@@ -489,11 +581,14 @@ void updateWindow(Wnd *w) {
         if (std::find(w->kids.begin(), w->kids.end(), k) != w->kids.end()) updateWindow(k);
 }
 
+// 37h: no size, no move, no order, no activation, but a new frame.
 void frameChanged(Wnd *w) {
     setPos(w, 0, w->wr, 0x37);
 }
 
-// ---- frames
+// ---- Frames
+//
+// The width of the frame: 4 can be sized, 5 dialog (blue band), 1 thin line, 0 none. An icon has none.
 static int frameW(Wnd *w) {
     if (w->iconic()) return 0;
     if ((w->style & WsThick) &&
@@ -511,6 +606,7 @@ static bool hasMenu(Wnd *w) {
     return !w->child() && w->menu && M(w->menu);
 }
 
+// Caption 18 pixels and a line; scroll bars 17, of which 1 lies on the frame if there is one.
 Rc clientOf(Wnd *w, Rc r) {
     if (w->iconic()) return r;
     int f = frameW(w);
@@ -524,27 +620,32 @@ Rc clientOf(Wnd *w, Rc r) {
     return r;
 }
 
-Rc scrollRect(Wnd *w, int bar) { // on the screen, with its border lines on the frame's
+Rc scrollRect(Wnd *w, int bar) {
     Rc q = w->cr;
     int f = frameW(w) ? 1 : 0;
     if (bar == 1) return w->style & WsV ? Rc{q.r, q.t - f, q.r + 17, q.b + f} : Rc{};
     return w->style & WsH ? Rc{q.l - f, q.b, q.r + f, q.b + 17} : Rc{};
 }
 
+// The caption on the screen, without the black line below it.
 static Rc captionRc(Wnd *w) {
     int f = frameW(w);
     Rc r{w->wr.l + f, w->wr.t + f, w->wr.r - f, w->wr.t + f + 18};
     return r;
-} // without the line below
+}
 
 static bool isMdiKid(Wnd *w) {
     return w->child() && w->parent && w->parent->cls && w->parent->cls->name == "MDICLIENT";
 }
 
+// Copies a part of a picture; CC0020h is SRCCOPY.
 static void put(DC *d, int x, int y, Surf *s, Rc from) {
     if (s) blit(d, {x, y, x + from.w(), y + from.h()}, s, from, 0xcc0020);
 }
 
+// Paints everything outside the client area: frame, caption with its buttons, menu bar, scroll bars.
+// sysColor numbers here: 2, 3 caption active and not; 10, 11 frame active and not; 9, 19 text in the caption;
+// 6 the black lines; 15 button face; 0 scroll bar.
 void ncPaint(Wnd *w) {
     if (!reallyVisible(w) || w->iconic()) return;
     u16 h = getDC(w, 2);
@@ -563,6 +664,7 @@ void ncPaint(Wnd *w) {
         u32 b = sysColor(on ? 10 : 11);
         for (int i = 1; i < 3; i++) frame(d, {i, i, W0 - i, H0 - i}, b);
         frame(d, {3, 3, W0 - 3, H0 - 3}, blk);
+        // The notches that mark the corners.
         int k = 22;
         for (int s : {k, W0 - k - 1}) {
             fillRect(d, {s, 1, s + 1, 3}, blk);
@@ -584,12 +686,15 @@ void ncPaint(Wnd *w) {
         fillRect(d, {r.l, r.b, r.r, r.b + 1}, blk);
         int l = r.l, rr = r.r;
         if (w->style & WsSys) {
+            // The picture holds two boxes side by side: for a normal window and for an MDI child.
             Surf *s = oem(32754);
             int sw = s ? s->w / 2 : 18;
             put(d, r.l, r.t, s, {isMdiKid(w) ? sw : 0, 0, (isMdiKid(w) ? sw : 0) + sw, 18});
             fillRect(d, {r.l + 18, r.t, r.l + 19, r.b}, blk);
             l = r.l + 19;
         }
+        // Right side, from the edge: maximize or restore, then minimize. Each has a second picture for
+        // "pressed".
         if (w->style & WsMaxBox) {
             put(d, rr - 17, r.t,
                 oem(w->style & WsMax ? (w->hot == 9 ? 32744 : 32747) : (w->hot == 9 ? 32745 : 32748)),
@@ -602,6 +707,7 @@ void ncPaint(Wnd *w) {
             fillRect(d, {rr - 18, r.t, rr - 17, r.b}, blk);
             rr -= 18;
         }
+        // The title is centered in the whole caption, but moves aside for the buttons.
         int tw = textWidth(d, w->text), x = std::max(l + 2, std::min((r.l + r.r - tw) / 2, rr - tw - 2));
         d->clip = Rgn(Rc{l, r.t, rr, r.b});
         d->clipped = true;
@@ -617,6 +723,7 @@ void ncPaint(Wnd *w) {
             drawScroll(d, r, b, w->sb[b], true, 0, w->cls->name == "ScrollBar");
         }
     }
+    // The corner between two scroll bars.
     if ((w->style & WsV) && (w->style & WsH)) {
         Rc q = R(w->cr);
         fillRect(d, {q.r + 1, q.b + 1, q.r + 16, q.b + 16}, sysColor(f == 4 ? 15 : 0));
@@ -624,6 +731,8 @@ void ncPaint(Wnd *w) {
     releaseDC(h);
 }
 
+// An icon on the desktop or in an MDI window: 32 x 32 picture on top, below it the title in up to several
+// lines. 411h: measure, break lines, center. 11h: draw the same way.
 static void drawIconWnd(Wnd *w, u16 hdc) {
     u16 h = hdc ? hdc : getDC(w, 2);
     if (DC *d = dcOf(h)) {
@@ -643,6 +752,12 @@ static void drawIconWnd(Wnd *w, u16 hdc) {
     if (!hdc) releaseDC(h);
 }
 
+// WM_NCHITTEST. x, y on the screen. The numbers are used in the whole file:
+//   0 nowhere         4 corner of the scroll bars   8 minimize
+//   1 client area     5 menu bar                    9 maximize or restore
+//   2 caption         6 horizontal scroll bar       10 left, 11 right, 12 top, 15 bottom edge
+//   3 system menu     7 vertical scroll bar         13, 14, 16, 17 corners: top left, top right, bottom left,
+//                                                   bottom right; 18 a border that cannot be sized
 int ncHit(Wnd *w, int x, int y) {
     if (w->iconic()) return 2;
     if (w->cr.has(x, y)) return 1;
@@ -653,6 +768,7 @@ int ncHit(Wnd *w, int x, int y) {
         bool l = x < r.l + 4, R = x >= r.r - 4, t = y < r.t + 4, b = y >= r.b - 4;
         if (l || R || t || b) {
             if (w->style & WsMax) return 18;
+            // Within 22 pixels of a corner an edge sizes in both directions.
             int k = 22;
             bool nl = x < r.l + k, nr = x >= r.r - k, nt = y < r.t + k, nb = y >= r.b - k;
             if ((t && nl) || (l && nt)) return 13;
@@ -684,7 +800,10 @@ int ncHit(Wnd *w, int x, int y) {
     return 18;
 }
 
-// ---- place and size
+// ---- Place and size
+//
+// Puts a window in front of its siblings, but behind those that are always on top (ex 8, WS_EX_TOPMOST), and
+// then the windows it owns in front of it.
 static void raise(Wnd *w) {
     auto &k = w->parent->kids;
     auto it = std::find(k.begin(), k.end(), w);
@@ -699,6 +818,7 @@ static void raise(Wnd *w) {
             if (o->owner && topOf(o->owner) == w) raise(o);
 }
 
+// The same together with the window that owns it, and that one's owner, and so on.
 static void raiseGroup(Wnd *w) {
     Wnd *r = w;
     while (r->owner) r = topOf(r->owner);
@@ -706,6 +826,7 @@ static void raiseGroup(Wnd *w) {
     raise(w);
 }
 
+// Moves a window with everything in it. Nothing is drawn.
 static void shift(Wnd *w, int x, int y) {
     w->wr = w->wr.off(x, y);
     w->cr = w->cr.off(x, y);
@@ -713,18 +834,29 @@ static void shift(Wnd *w, int x, int y) {
     for (Wnd *k : w->kids) shift(k, x, y);
 }
 
+// mw, mh: size when maximized; mx, my: its place; tw, th: smallest size; Tw, Th: largest size.
 struct MinMax {
     int mw, mh, mx, my, tw, th, Tw, Th;
 };
 
 static MinMax minMax(Wnd *w);
 
-void setPos(Wnd *w, u16 after, Rc r,
-    u16 fl) { // r on the screen; flags as in SetWindowPos (1 no size, 2 no move, 4 no order, 8 no redraw, 10 no activation, 20 frame, 40 show, 80 hide)
+// All changes of place, size, order and visibility end up here. r is on the screen. The flags fl are those of
+// SetWindowPos:
+//   1 keep size    4 keep order   10h do not activate   40h show
+//   2 keep place   8 no redraw    20h new frame         80h hide
+// after: 0 in front, 1 behind all, FFFFh always on top, FFFEh no longer always on top, or a window to go
+// behind.
+//
+// Messages: WM_WINDOWPOSCHANGING, WM_NCCALCSIZE, (activation), WM_NCPAINT, WM_WINDOWPOSCHANGED. DefWindowProc
+// makes WM_MOVE and WM_SIZE out of the last one.
+void setPos(Wnd *w, u16 after, Rc r, u16 fl) {
     if (!w || w == desk) return;
     int px = w->parent == desk ? 0 : w->parent->cr.l, py = w->parent == desk ? 0 : w->parent->cr.t;
     u16 hw = w->h;
     int oldW = w->wr.w(), oldH = w->wr.h();
+    // Ask first. WINDOWPOS: window, after, x, y, width, height, flags; seven words, place relative to the
+    // parent.
     {
         Stack s(14);
         w16(s.p, w->h);
@@ -752,6 +884,8 @@ void setPos(Wnd *w, u16 after, Rc r,
     bool kid = w->parent != desk, order = false;
     if (move) shift(w, r.l - w->wr.l, r.t - w->wr.t);
     if (size || (fl & 0x20)) {
+        // WM_NCCALCSIZE gets the new window, the old window and the old client area; the first comes back as
+        // the new client area.
         w->wr = r;
         Rc cr;
         {
@@ -763,15 +897,17 @@ void setPos(Wnd *w, u16 after, Rc r,
             sendMsg(w, WM_NCCALCSIZE, 1, s.p);
             if (!W(hw)) return;
             cr = getRc(s.p);
+            // A window near 32767 has edges beyond 16 bits: take the value that is nearest to the window.
             auto near = [](int v, int to) {
                 return to + (s16)(v - to);
             };
             cr = {near(cr.l, r.l), near(cr.t, r.t), near(cr.r, r.r), near(cr.b, r.b)};
-        } // a window near 32767 has edges beyond 16 bits
+        }
         int dx = cr.l - w->cr.l, dy = cr.t - w->cr.t;
         w->cr = cr;
         if (dx || dy)
             for (Wnd *k : w->kids) shift(k, dx, dy);
+        // A new picture for the new size. The old contents stay in the top left corner.
         if (!kid && (!w->surf || w->surf->w != r.w() || w->surf->h != r.h())) {
             auto s = std::make_shared<Surf>(std::max(1, r.w()), std::max(1, r.h()));
             std::fill(s->px.begin(), s->px.end(), 0xffffff);
@@ -781,6 +917,7 @@ void setPos(Wnd *w, u16 after, Rc r,
             w->surf = s;
         }
     }
+    // The place among its siblings.
     if (!(fl & 4)) {
         auto &k = w->parent->kids;
         vector<Wnd *> before = k;
@@ -810,6 +947,7 @@ void setPos(Wnd *w, u16 after, Rc r,
         w->style &= ~WsVisible;
         w->upd = {};
     }
+    // From here on regions are worked out anew. Then activate, redraw, tell.
     layout++;
     bool now = reallyVisible(w);
     if (!(fl & 0x10) && !(fl & 0x80) && !kid && w->vis()) {
@@ -817,6 +955,7 @@ void setPos(Wnd *w, u16 after, Rc r,
         if (!W(hw)) return;
     }
     if (!(fl & 8)) {
+        // The parent paints what a child has uncovered.
         if (kid && was && (!now || move || size)) {
             Rgn q(old);
             if (now && !move) q = combine(q, Rgn(w->wr), 4);
@@ -832,6 +971,8 @@ void setPos(Wnd *w, u16 after, Rc r,
                 else
                     sendMsg(w, WM_NCPAINT, 1);
                 if (!W(hw)) return;
+                // Everything again if the window appears, a child moved, or the class wants it (CS_HREDRAW
+                // and CS_VREDRAW, together 3); otherwise only the part that is new.
                 if (show || (kid && (move || order)) || (w->cls->style & 3) || (fl & 0x20 && cl) ||
                     w->iconic())
                     invalidate(w);
@@ -849,6 +990,7 @@ void setPos(Wnd *w, u16 after, Rc r,
     if (!move && !size && !order && !(fl & 0xe0) && w->cr == oldC) return; // nothing changed, nothing to tell
     {
         Stack s(14);
+        // The program learns what really changed, whatever flags came in.
         u16 f2 = fl | (move ? 0 : 2) | (size || !(w->cr.w() == oldC.w() && w->cr.h() == oldC.h()) ? 0 : 1);
         if (size || w->cr.w() != oldC.w() || w->cr.h() != oldC.h()) f2 &= ~1;
         w16(s.p, w->h);
@@ -862,6 +1004,7 @@ void setPos(Wnd *w, u16 after, Rc r,
     }
 }
 
+// WM_SIZE: wParam 0 normal, 1 icon, 2 maximized.
 static void sendSize(Wnd *w) {
     sendMsg(w, WM_SIZE,
         w->iconic()        ? 1
@@ -875,6 +1018,8 @@ static void sendMove(Wnd *w) {
     sendMsg(w, WM_MOVE, 0, (u32)(u16)(w->cr.t - py) << 16 | (u16)(w->cr.l - px));
 }
 
+// Asks the program with WM_GETMINMAXINFO. Five points: reserved, size when maximized, its place, smallest and
+// largest size while sizing. A maximized window is larger than the screen by its frame, which lies outside.
 static MinMax minMax(Wnd *w) {
     Rc p = w->parent == desk ? desk->wr : w->parent->cr;
     int f = frameW(w);
@@ -896,6 +1041,8 @@ static MinMax minMax(Wnd *w) {
     return {G(2), G(3), G(4), G(5), G(6), G(7), G(8), G(9)};
 }
 
+// A free place for an icon: the one it had, or the first free cell of a grid of 75 x 66 pixels, from the
+// bottom left to the right and then up.
 static Rc iconPlace(Wnd *w) {
     int iw = 74, ih = 64;
     bool kid = w->parent != desk;
@@ -914,22 +1061,28 @@ static Rc iconPlace(Wnd *w) {
     return {p.l, p.b - 66, p.l + iw, p.b};
 }
 
-static void ownedPopups(
-    Wnd *w, bool on) { // hides the windows a window owns, or shows those that were hidden this way
+// Hides the windows that w owns, or shows those that were hidden this way.
+static void ownedPopups(Wnd *w, bool on) {
     vector<u16> v;
     for (Wnd *k : desk->kids)
         if (k->owner == w && (on ? k->popHid && !k->vis() : k->vis())) v.push_back(k->h);
     for (size_t i = v.size(); i--;)
         if (Wnd *k = W(v[i])) {
             k->popHid = !on;
+            // lParam: 3 the owner opens, 1 the owner closes.
             sendMsg(k, WM_SHOWWINDOW, on, on ? 3 : 1);
             if ((k = W(v[i]))) setPos(k, 0, k->wr, on ? 0x57 : 0x97);
         }
 }
 
+// cmd is a number of ShowWindow (SW_...):
+//   0 hide      2 as icon, active   4 show, not active   6 as icon           8 show as it is, not active
+//   1 normal    3 maximize          5 show as it is      7 icon, not active  9 restore
+// -1 is our own: hide without WM_SHOWWINDOW, for a window that is destroyed.
 void showWindow(Wnd *w, int cmd) {
     u16 h = w->h;
     bool was = w->vis();
+    // Activates another window when this one goes: its owner, otherwise the next one in the order.
     auto next = [&] {
         if (active == w || (active && active->owner == w)) {
             Wnd *n = nullptr;
@@ -943,10 +1096,12 @@ void showWindow(Wnd *w, int cmd) {
             setActive(n);
         }
     };
+    // Already on the screen as wanted: at most activate it.
     if (was && !(w->style & (WsMin | WsMax)) && (cmd == 1 || cmd == 5 || cmd == 9) && !w->needSize) {
         if (w->parent == desk && cmd != 9) setActive(w);
         return;
     }
+    // An icon may refuse to open.
     if (w->iconic() && was && (cmd == 1 || cmd == 9 || cmd == 3)) {
         if (!sendMsg(w, WM_QUERYOPEN) || !W(h)) return;
     }
@@ -963,6 +1118,7 @@ void showWindow(Wnd *w, int cmd) {
     }
     if (!was) sendMsg(w, WM_SHOWWINDOW, 1);
     if (!W(h)) return;
+    // `old`: what it was before. fl is for setPos: show; a child is not activated and keeps its order.
     u32 old = w->style & (WsMin | WsMax);
     int fl = w->parent != desk ? 0x54 : 0x40;
     Rc r = w->wr;
@@ -994,6 +1150,7 @@ void showWindow(Wnd *w, int cmd) {
         setPos(w, 0, r, fl | (old != (w->style & (WsMin | WsMax)) ? 0x20 : 0));
     } else if (cmd == 1 || cmd == 9 || cmd == 4) {
         if (old) {
+            // Restoring an icon that was maximized before makes it maximized again.
             bool back = (old & WsMin) && w->wasMax && cmd == 9;
             w->style &= ~(WsMin | WsMax);
             w->minX = -1;
@@ -1012,6 +1169,7 @@ void showWindow(Wnd *w, int cmd) {
         ownedPopups(w, true);
         if (!W(h)) return;
     }
+    // A top window gets its first WM_SIZE and WM_MOVE here and not when it is made.
     if (w->needSize) {
         w->needSize = false;
         sendSize(w);
@@ -1022,10 +1180,14 @@ void showWindow(Wnd *w, int cmd) {
     if (w->parent == desk && !(fl & 0x10) && cmd != 4 && cmd != 8) setActive(w);
 }
 
-// ---- focus and activation
+// ---- Focus and activation
+//
+// `active` is the top window with the lit caption, `focus` the window with the keyboard.
+
 void setFocus(Wnd *w) {
     if (w == focus) return;
     if (w && w != desk) {
+        // Not for a disabled window; an icon can have it.
         if (!w->enabled() || w->iconic()) {
             if (!w->iconic()) return;
         }
@@ -1045,8 +1207,11 @@ void setFocus(Wnd *w) {
     if (w && focus == w) sendMsg(w, WM_SETFOCUS, o && !o->dead ? o->h : 0);
 }
 
+// Order: WM_NCACTIVATE and WM_ACTIVATE to the old window, WM_ACTIVATEAPP to both programs if they differ,
+// then the same two to the new window, and the focus. nullptr: no window is active.
 void setActive(Wnd *w) {
     if (w == active || (w && (w->dead || w->child()))) return;
+    // The hook gets a structure: by mouse or not, and the window active so far.
     if (w && w->task == cur && hookOf(5)) {
         u16 h = w->h;
         Stack q(4);
@@ -1064,6 +1229,7 @@ void setActive(Wnd *w) {
     if (w && w->dead) return;
     active = w;
     auto app = [&](Task *t, int on, Task *other) {
+        // Not to the idle task, which belongs to no program.
         if (t && t != idleTaskOf())
             for (Wnd *k : vector<Wnd *>(desk->kids))
                 if (W(k->h) == k && k->task == t) sendMsg(k, WM_ACTIVATEAPP, on, other ? taskH(other) : 0);
@@ -1079,6 +1245,7 @@ void setActive(Wnd *w) {
     if (w->dead) return;
     raiseGroup(w);
     layout++;
+    // Note it with the window at the end of the chain of owners, for GetLastActivePopup.
     Wnd *r = w;
     while (r->owner) {
         r = topOf(r->owner);
@@ -1090,7 +1257,10 @@ void setActive(Wnd *w) {
     if (active == w && (!focus || topOf(focus) != w)) setFocus(w->iconic() ? nullptr : w);
 }
 
-// ---- creation and end
+// ---- Creation and end
+//
+// Windows looks for a class in this order: the module's own, those for all programs (CS_GLOBALCLASS, 4000h),
+// then the built-in ones.
 static Cls *findCls(const string &n, u16 inst) {
     Module *m = modOf(inst);
     for (Cls *k : classes)
@@ -1128,10 +1298,13 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
         w->parent = desk;
         w->owner = parent && parent != desk ? topOf(parent) : nullptr;
     }
+    // Neither child nor popup: an overlapped window, which always has a caption.
     if (!(style & (WsChild | WsPopup))) style |= WsCaption | WsClipSib;
     if (style & WsPopup) style |= WsClipSib;
     w->style = style & ~WsVisible;
     int cmd = 5;
+    // CW_USEDEFAULT is 8000h, as a signed number -32768. Then y holds the command for ShowWindow, and each
+    // new window opens a little further down and to the right.
     static int casc = 0;
     if (!(style & (WsChild | WsPopup))) {
         if (x == -32768) {
@@ -1152,6 +1325,8 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
         w->id = menu;
     else {
         w->menu = menu;
+        // Without a menu of its own the window gets that of its class: a name far away, a saved name, or a
+        // number.
         if (!menu && HI(k->menu))
             w->menu = loadMenu(k->mod, rname(k->menu));
         else if (!menu && !k->menuName.empty())
@@ -1160,6 +1335,7 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
             w->menu = loadMenu(k->mod, rid(k->menu));
         if (Menu *m = M(w->menu)) m->bar = true;
     }
+    // A new child goes behind its siblings, a new top window in front.
     if (kid)
         w->parent->kids.push_back(w);
     else
@@ -1171,6 +1347,7 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
     w->cr = w->wr;
     layout++;
     u16 h = w->h;
+    // The smallest and largest size hold from the start.
     if ((style & WsThick) || !(style & (WsPopup | WsChild))) {
         MinMax m = minMax(w);
         {
@@ -1181,6 +1358,8 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
         }
         w->normal = w->wr;
     }
+    // CREATESTRUCT, 34 bytes, with its fields from last to first of CreateWindowEx. Text and class name
+    // follow it on the stack.
     Stack s(34 + 8 + (int)std::min<size_t>(text.size(), 2000) + 1 + cn.size() + 1);
     FP cs = s.p, tp = s.p + 42, cp = tp + std::min<size_t>(text.size(), 2000) + 1;
     pstr(tp, text, 2001);
@@ -1197,6 +1376,7 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
     w32(cs + 22, tp);
     w32(cs + 26, cn[0] == '#' ? (u16)atoi(cn.c_str() + 1) : cp);
     w32(cs + 30, ex);
+    // The CBT hook may forbid the window.
     if (hookOf(5)) {
         Stack q(6);
         w32(q.p, cs);
@@ -1208,6 +1388,7 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
             return nullptr;
         }
     }
+    // 0 from WM_NCCREATE or -1 from WM_CREATE: the program does not want the window.
     if (!sendMsg(w, WM_NCCREATE, 0, cs)) {
         if (W(h)) destroyWindow(w);
         return nullptr;
@@ -1235,11 +1416,14 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
         sendMove(w);
         if (!W(h)) return nullptr;
     } else
+        // A top window learns its size when it is first shown.
         w->needSize = true;
+    // Unless WS_EX_NOPARENTNOTIFY (4).
     if (kid && !(ex & 4) && w->parent != desk) {
         sendMsg(w->parent, WM_PARENTNOTIFY, WM_CREATE, (u32)w->id << 16 | w->h);
         if (!W(h)) return nullptr;
     }
+    // To be born as an icon or in full size: showWindow does that.
     if (style & (WsMin | WsMax)) {
         u32 st = style & (WsMin | WsMax);
         w->style &= ~st;
@@ -1253,6 +1437,7 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
     return W(h);
 }
 
+// WM_DESTROY goes to parents before their children, WM_NCDESTROY the other way round.
 static void destroyTree(Wnd *w) {
     if (w->dead) return;
     sendMsg(w, WM_DESTROY);
@@ -1260,6 +1445,8 @@ static void destroyTree(Wnd *w) {
         if (std::find(w->kids.begin(), w->kids.end(), k) != w->kids.end()) destroyTree(k);
 }
 
+// Takes a window out of everything that may point to it. The Wnd object itself stays, marked dead: native
+// code higher up may still hold it.
 static void freeTree(Wnd *w) {
     for (Wnd *k : vector<Wnd *>(w->kids)) freeTree(k);
     if (!w->dead) sendMsg(w, WM_NCDESTROY);
@@ -1285,7 +1472,7 @@ static void freeTree(Wnd *w) {
     }
     wnds.erase(w->h);
     layout++;
-} // the object itself stays: native code higher up may still hold it
+}
 
 void destroyWindow(Wnd *w) {
     if (!w || w == desk || w->dead) return;
@@ -1299,6 +1486,7 @@ void destroyWindow(Wnd *w) {
     if (!W(h)) return;
     if (w->vis()) showWindow(w, -1);
     if (!W(h)) return;
+    // First the windows it owns, then activate its owner or the next one.
     if (!w->child()) {
         for (Wnd *k : vector<Wnd *>(desk->kids))
             if (W(k->h) == k && k->owner == w) destroyWindow(k);
@@ -1325,6 +1513,7 @@ void setText(Wnd *w, const string &s) {
     sendMsg(w, WM_SETTEXT, 0, k.p);
 }
 
+// A window of another program is not asked: like Windows, we give its title.
 string getText(Wnd *w) {
     if (w->task != cur) return w->text;
     int n = LO(sendMsg(w, WM_GETTEXTLENGTH));
@@ -1333,13 +1522,16 @@ string getText(Wnd *w) {
     return gstr(k.p);
 }
 
-// ---- input
+// ---- Input
+//
+// The top window at a point of the screen, or nullptr for the bare desktop.
 static Wnd *topAt(int x, int y) {
     for (Wnd *k : desk->kids)
         if (k->vis() && k->wr.has(x, y)) return k;
     return nullptr;
 }
 
+// The innermost child at the point. Disabled children let the mouse through to their parent.
 static Wnd *childAt(Wnd *w, int x, int y) {
     if (w->iconic() || !w->cr.has(x, y)) return w;
     for (Wnd *k : w->kids)
@@ -1350,6 +1542,7 @@ static Wnd *childAt(Wnd *w, int x, int y) {
     return w;
 }
 
+// The close button of a Mac window or quitting the app: SC_CLOSE, as from the system menu.
 static void closeAsk(Wnd *w) {
     if (w->enabled())
         postMsg(w->h, WM_SYSCOMMAND, 0xf060, 0);
@@ -1357,16 +1550,20 @@ static void closeAsk(Wnd *w) {
         beep();
 }
 
+// ---- Requests from the Mac for the idle task: start a program, quit, change the mode
 static string runText;
 static bool wantQuit = false;
-static u8 tapped[256]; // pressed since a program last asked
+static u8 tapped[256]; // keys pressed since a program last asked
 static bool wantMode;
 static Input modeIn;
+
+// The last click on the bare desktop.
 static u32 deskClick;
 static int deskX, deskY;
 bool classic = false; // classic: one Mac window shows the whole desktop
 
-// a window that opens, moves or goes under the resting pointer: the one now below it gets a mouse move, as in Windows
+// When a window opens, moves or goes under the resting pointer, the one that is now below it gets a mouse
+// move, as in Windows.
 static void pointerRests() {
     static u32 seen;
     static u16 last;
@@ -1381,11 +1578,15 @@ static void pointerRests() {
     u16 h = childAt(t, mouseX, mouseY)->h;
     if (h == last) return;
     last = h;
+    // Raw input carries the top window; hwMsg finds the child later.
     auto &q = t->task->u->hw;
     if (q.empty() || q.back().msg != WM_MOUSEMOVE)
         q.push_back({t->h, WM_MOUSEMOVE, 0, 0, msNow(), (s16)mouseX, (s16)mouseY});
 }
 
+// Takes the events of the Mac and gives each to the program it concerns. Runs in whichever program is
+// waiting. Meaning of the fields of Input for each kind: x, y the pointer on the screen; a the button (1 is
+// the right one) or, for keys, the virtual key + 100h if down; then x is the scan code and y the character.
 static void pumpInput() {
     pointerRests();
     Input i;
@@ -1417,9 +1618,11 @@ static void pumpInput() {
                 break;
             }
             if (!w || !w->task || !w->task->u) break;
+            // An up message has the number after the down message.
             u16 m = i.kind == InMove ? WM_MOUSEMOVE
                                      : (i.a == 1 ? WM_RBUTTONDOWN : WM_LBUTTONDOWN) + (i.kind == InUp);
             auto &q = w->task->u->hw;
+            // Several moves in a row become one.
             if (m == WM_MOUSEMOVE && !q.empty() && q.back().msg == WM_MOUSEMOVE &&
                 q.back().hwnd == topOf(w)->h) {
                 q.back().x = i.x;
@@ -1436,6 +1639,8 @@ static void pumpInput() {
             if (down) tapped[vk] = 1;
             Wnd *w = focus ? focus : active;
             if (!w || !w->task || !w->task->u) break;
+            // lParam while in the queue: character in the low byte, scan code above bit 16, bit 30 "was
+            // down".
             w->task->u->hw.push_back({w->h, (u16)(down ? WM_KEYDOWN : WM_KEYUP), vk,
                 (u32)(i.x & 0x1ff) << 16 | (was ? 1u << 30 : 0) | (u32)(i.y & 255), i.time, (s16)mouseX,
                 (s16)mouseY});
@@ -1446,11 +1651,15 @@ static void pumpInput() {
             break;
         case InActivate:
             if (Wnd *w = W(i.hwnd))
+                // FFFFh in the queue of posted messages is our own: "activate this window", done by getMsg in
+                // the program the window belongs to.
                 if (w != active && !(w->cls->sys && w->cls->name != "#32770") && w->task && w->task->u &&
                     w->enabled())
                     postMsg(w->h, 0xffff, 0, 0);
             break;
         case InDeactivate:
+            // The app lost the keyboard: release all keys but the mouse buttons (1, 2). FFFEh in the raw
+            // queue ends menus and dragging in every program.
             for (int k = 0; k < 256; k++)
                 if (async[k] && k > 2) {
                     async[k] = keys[k] = 0;
@@ -1474,6 +1683,7 @@ static void pumpInput() {
             Wnd *t = W(i.hwnd);
             if (!t) t = topAt(i.x, i.y);
             if (!t) break;
+            // The nearest window with a vertical scroll bar scrolls one line for each step.
             Wnd *w = childAt(t, i.x, i.y);
             while (w != desk && !(w->style & WsV)) w = w->parent;
             if (w && w != desk)
@@ -1484,12 +1694,18 @@ static void pumpInput() {
     }
 }
 
+// The character of each key that is down, for translateMsg: the Mac has worked it out from the keyboard
+// layout.
 static u8 chars[256];
+
+// The last click, to recognize a double click.
 static u32 clickTime;
 static u16 clickWnd;
 static int clickX, clickY, clickMsg;
 
-static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; false: dropped
+// Turns a raw event into the message for a window, in the program that asked for it: finds the child, asks
+// for the hit code, activates, sets the pointer. false: the event is dropped.
+static bool hwMsg(Msg &m) {
     if (m.msg == 0xfffe) return false;
     if (m.msg == WM_KEYDOWN || m.msg == WM_KEYUP) {
         u8 vk = m.wp;
@@ -1498,18 +1714,23 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
             chars[vk] = m.lp;
         else if (down)
             chars[vk] = 0;
+        // Bit 0 of the state changes with each press: Caps Lock and the like.
         keys[vk] = down ? 0x80 | ((keys[vk] ^ 1) & 1) : keys[vk] & 1;
         Wnd *w = focus ? focus : active;
         if (!w) return false;
+        // A system key: with Alt but not Ctrl, Alt itself (12h), F10 (79h), or if no window has the focus.
         bool alt = keys[0x12] & 0x80,
              sys = !focus || (alt && !(keys[0x11] & 0x80)) || vk == 0x12 || vk == 0x79;
         m.hwnd = w->h;
+        // lParam: repeat count 1, scan code, bit 29 Alt is down, bit 30 was down before, bit 31 released.
         u32 lp = (m.lp & 0x41ff0000) | 1;
         if (alt && vk != 0x12) lp |= 0x20000000;
         if (vk == 0x12 && down) lp |= 0x20000000;
         if (!down) lp |= 0xc0000000;
         m.lp = lp;
+        // WM_KEYDOWN becomes WM_SYSKEYDOWN.
         if (sys) m.msg += 4;
+        // A WH_KEYBOARD hook that returns nonzero swallows the key.
         if (FP hk = hookOf(2))
             if (LO(callProc(hk, {0, m.wp, HI(m.lp), LO(m.lp)}, cur->inst))) return false;
         return w->task == cur;
@@ -1517,6 +1738,7 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
     bool dn = m.msg == WM_LBUTTONDOWN || m.msg == WM_RBUTTONDOWN;
     if (m.msg != WM_MOUSEMOVE) keys[m.msg >= WM_RBUTTONDOWN ? 2 : 1] = dn ? 0x80 : 0;
     int x = m.x, y = m.y;
+    // wParam of mouse messages: 1 left, 2 right button, 4 Shift, 8 Ctrl.
     u16 wp = (keys[1] & 0x80 ? 1 : 0) | (keys[2] & 0x80 ? 2 : 0) | (keys[0x10] & 0x80 ? 4 : 0) |
              (keys[0x11] & 0x80 ? 8 : 0);
     Wnd *w = capture;
@@ -1524,6 +1746,7 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
     Wnd *t = W(m.hwnd);
     if (!w) {
         if (!t) return false;
+        // A disabled window beeps, and the dialog that disabled it comes to the front.
         if (!t->enabled() || (sysModal && t != sysModal && topOf(t) != sysModal)) {
             if (dn) {
                 beep();
@@ -1540,16 +1763,19 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
         w = childAt(t, x, y);
         if (w->task != cur) return false;
         ht = (s16)sendMsg(w, WM_NCHITTEST, 0, (u32)(u16)y << 16 | (u16)x);
+        // -1 (HTTRANSPARENT) passes the mouse on to the parent.
         while (ht == -1 && w->parent && w->parent != desk) {
             w = w->parent;
             ht = (s16)sendMsg(w, WM_NCHITTEST, 0, (u32)(u16)y << 16 | (u16)x);
         }
         if (dn) {
+            // A click in a child is reported to all its parents.
             if (w->child())
                 for (Wnd *p = w; p->child() && !(p->ex & 4) && p->parent != desk; p = p->parent)
                     sendMsg(p->parent, WM_PARENTNOTIFY, m.msg,
                         (u32)(u16)(y - p->parent->cr.t) << 16 | (u16)(x - p->parent->cr.l));
             Wnd *tp = topOf(w);
+            // WM_MOUSEACTIVATE answers: 1 activate, 2 activate but drop the click, 3 no, 4 no and drop it.
             if (tp != active || w->child()) {
                 u16 h = w->h;
                 int r = LO(sendMsg(w, WM_MOUSEACTIVATE, tp->h, (u32)m.msg << 16 | (u16)ht));
@@ -1563,6 +1789,8 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
         sendMsg(w, WM_SETCURSOR, w->h, (u32)m.msg << 16 | (u16)ht);
         if (!W(h)) return false;
     }
+    // Double click: the same button, window and place (4 pixels) within half a second. Inside the client area
+    // only for classes with CS_DBLCLKS (8).
     if (dn) {
         bool dbl = m.time - clickTime < 500 && clickWnd == w->h && abs(x - clickX) < 5 &&
                    abs(y - clickY) < 5 && clickMsg == m.msg;
@@ -1574,6 +1802,7 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
         if (dbl && (ht != 1 || (w->cls->style & 8))) m.msg += 2;
     }
     m.hwnd = w->h;
+    // Outside the client area the messages are the WM_NC ones, with the hit code and screen coordinates.
     if (ht != 1) {
         m.msg -= WM_MOUSEMOVE - WM_NCMOUSEMOVE;
         m.wp = ht;
@@ -1586,6 +1815,7 @@ static bool hwMsg(Msg &m) { // a raw event becomes the message for a window; fal
     return true;
 }
 
+// The first timer of t that is due. take: start its next interval. lParam is the procedure, if there is one.
 static bool timerDue(Task *t, Msg &m, bool take) {
     u32 now = msNow();
     for (auto &k : timers)
@@ -1599,6 +1829,7 @@ static bool timerDue(Task *t, Msg &m, bool take) {
     return false;
 }
 
+// Is there anything to do for t? The idle task is the first in the list and has work of its own.
 bool taskWants(Task *t) {
     TaskUser *u = t->u;
     if (!u) return false;
@@ -1622,6 +1853,7 @@ void killTimer(u16 h, u16 id, bool sys) {
         timers.end());
 }
 
+// Milliseconds until the next timer or the next blink, at most 1000.
 static int nextTimer() {
     int d = 1000;
     u32 now = msNow();
@@ -1637,6 +1869,9 @@ static void blink() {
     }
 }
 
+// The order in which Windows gives out messages: posted, WM_QUIT, input, WM_PAINT, timers. Sent messages are
+// answered in between. If there is nothing, other programs run, and only when they have nothing either
+// the screen is brought up to date and we sleep.
 bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
     TaskUser *u = cur->u;
     auto fits = [&](const Msg &q) {
@@ -1646,13 +1881,15 @@ bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
         }
         return (!lo && !hi) || (q.msg >= lo && q.msg <= hi);
     };
-    bool looked =
-        false; // peeking: one more look after the others ran, then give up; what waits may be outside the range asked for
+    // Peeking: one more look after the others ran, then give up. What waits may be outside the range asked
+    // for.
+    bool looked = false;
     for (;;) {
         pumpInput();
         answerSent();
         blink();
         for (size_t i = 0; i < u->posted.size(); i++) {
+            // Our own "activate this window", see pumpInput.
             if (u->posted[i].msg == 0xffff) {
                 Wnd *w = W(u->posted[i].hwnd);
                 u->posted.erase(u->posted.begin() + i);
@@ -1672,6 +1909,8 @@ bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
             if (remove) u->quit = false;
             return true;
         }
+        // Raw input is looked at only if the range includes mouse, keyboard or WM_NC mouse messages (A0h to
+        // A9h).
         bool wantHw = (!lo && !hi) || (lo <= WM_RBUTTONDBLCLK && hi >= WM_MOUSEMOVE) ||
                       (lo <= WM_SYSCHAR && hi >= WM_KEYDOWN) || (lo <= 0xa9 && hi >= 0xa0);
         while (wantHw && !u->hw.empty()) {
@@ -1684,9 +1923,10 @@ bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
             }
             m = q;
             u->last = m;
+            // Only peeking: keep it with the posted ones, since it is a finished message now.
             if (!remove) u->posted.push_front(m);
             return true;
-        } // already a finished message
+        }
         if ((!lo && !hi) || (lo <= WM_PAINT && hi >= WM_PAINT))
             if (Wnd *w = paintNext(desk, cur, true))
                 if (!h || isDesc(w, W(h) ? W(h) : w)) {
@@ -1726,6 +1966,8 @@ bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
         if (!wait) {
             present();
             if (headless) hostScript();
+            // A program that peeks without end gets 1 ms of sleep after 200 looks within the same
+            // millisecond.
             static u32 lastT = 0, spins = 0;
             if (msNow() == lastT) {
                 if (++spins > 200) {
@@ -1743,12 +1985,15 @@ bool getMsg(Msg &m, u16 h, u16 lo, u16 hi, bool remove, bool wait) {
     }
 }
 
+// A timer with a procedure calls that one, with the time in place of lParam.
 u32 dispatchMsg(const Msg &m) {
     if ((m.msg == WM_TIMER || m.msg == WM_SYSTIMER) && HI(m.lp))
         return callProc(m.lp, {m.hwnd, m.msg, m.wp, HI(m.time), LO(m.time)}, cur->inst);
     Wnd *w = W(m.hwnd);
     if (!w) return 0;
     u32 r = sendMsg(w, m.msg, m.wp, m.lp);
+    // A window that does not call BeginPaint would get WM_PAINT for ever. After 20 in a row we call it
+    // painted.
     if (m.msg == WM_PAINT && W(m.hwnd) && !w->upd.empty() && w->task == cur) {
         static u16 lastW;
         static int n;
@@ -1760,9 +2005,11 @@ u32 dispatchMsg(const Msg &m) {
     return r;
 }
 
+// Makes WM_CHAR (WM_SYSCHAR) and puts it first in the queue.
 void translateMsg(const Msg &m) {
     if (m.msg != WM_KEYDOWN && m.msg != WM_SYSKEYDOWN) return;
     u8 ch = chars[m.wp & 255];
+    // With Ctrl: letters give 1 to 26, Enter 10, Backspace 127, [ \ ] give 27 to 29.
     if (keys[0x11] & 0x80 && !(keys[0x12] & 0x80)) {
         if (m.wp >= 'A' && m.wp <= 'Z')
             ch = m.wp - 64;
@@ -1783,6 +2030,9 @@ void translateMsg(const Msg &m) {
     cur->u->posted.push_front({m.hwnd, (u16)(m.msg + 2), ch, m.lp, m.time, m.x, m.y});
 }
 
+// The next raw event for our own loops: menus, scroll bars, dragging. It does not go through hwMsg, so m.hwnd
+// is the top window and x, y are on the screen; FFFEh means stop. ms: how long to wait, -1 without end;
+// false: the time is over or a timer has run. Painting and timers go on meanwhile.
 bool waitHw(Msg &m, int ms) {
     TaskUser *u = cur->u;
     u32 t0 = msNow();
@@ -1806,6 +2056,7 @@ bool waitHw(Msg &m, int ms) {
         if (Wnd *w = paintNext(desk, cur, true)) {
             dispatchMsg(
                 {w->h, (u16)(w->iconic() && w->cls->icon ? WM_PAINTICON : WM_PAINT), 0, 0, msNow(), 0, 0});
+            // As in dispatchMsg: do not paint the same window for ever.
             if (!w->dead) {
                 static int guard;
                 if (!w->upd.empty() && ++guard > 50) {
@@ -1831,7 +2082,10 @@ bool waitHw(Msg &m, int ms) {
     }
 }
 
-// ---- moving and sizing with the mouse, buttons of the caption
+// ---- Moving and sizing with the mouse, buttons of the caption
+//
+// Moves (ht 2) or sizes (ht 10 to 17) a window until the button is released. x0, y0: where it was pressed.
+// Esc puts it back. It has a message loop of its own, and the program sees each step.
 static void dragWindow(Wnd *w, int ht, int x0, int y0) {
     u16 h = w->h;
     Rc r0 = w->wr;
@@ -1851,14 +2105,17 @@ static void dragWindow(Wnd *w, int ht, int x0, int y0) {
         }
         if (m.msg == WM_LBUTTONUP) break;
         if (m.msg != WM_MOUSEMOVE) continue;
+        // A child stays inside its parent: the pointer counts only there.
         if (w->parent && w->parent != desk) {
             Rc c = w->parent->cr;
             m.x = std::max(c.l, std::min<int>(m.x, c.r - 1));
             m.y = std::max(c.t, std::min<int>(m.y, c.b - 1));
         }
         int dx = m.x - x0, dy = m.y - y0;
+        // The first 2 pixels do not count, so that a click is not a move.
         if (!moved && abs(dx) < 3 && abs(dy) < 3 && ht == 2) continue;
         moved = true;
+        // From now on the Mac moves the picture itself, straight with the mouse; we follow.
         if (ht == 2 && w->parent == desk && !host) {
             host = true;
             hostDrag(h, x0 - r0.l, y0 - r0.t);
@@ -1877,6 +2134,7 @@ static void dragWindow(Wnd *w, int ht, int x0, int y0) {
         if (!(r == w->wr)) {
             setPos(w, 0, r, 0x14);
             if (!W(h)) break;
+            // Remember where the user has put the icon.
             if (w->iconic()) {
                 w->minX = r.l - px;
                 w->minY = r.t - py;
@@ -1908,8 +2166,11 @@ static void dragWindow(Wnd *w, int ht, int x0, int y0) {
     }
 }
 
+// The button went down outside the client area. Most of it becomes a WM_SYSCOMMAND, so that programs can
+// catch it. true: something was done.
 bool ncDown(Wnd *w, int ht, int x, int y, bool dbl) {
     u16 h = w->h;
+    // Double click: the system menu box closes, the caption restores or maximizes.
     if (dbl && (ht == 2 || ht == 3)) {
         sendMsg(w, WM_SYSCOMMAND,
             ht == 3 && !w->iconic()      ? 0xf060
@@ -1928,6 +2189,7 @@ bool ncDown(Wnd *w, int ht, int x, int y, bool dbl) {
     case 5: sendMsg(w, WM_SYSCOMMAND, 0xf095, (u32)(u16)y << 16 | (u16)x); return true;
     case 6:
     case 7: trackScroll(w, ht - 6, x, y); return true;
+    // Minimize and maximize work when the button is released over them. `in`: the pointer is over it now.
     case 8:
     case 9: {
         capture = w;
@@ -1967,6 +2229,12 @@ bool ncDown(Wnd *w, int ht, int x, int y, bool dbl) {
     return false;
 }
 
+// The commands of the system menu. The low four bits are extra information: for sizing the edge (hit code
+// minus 9), so the test ignores them.
+//   F000h size       F030h maximize          F080h horizontal bar   F120h restore
+//   F010h move       F060h close             F090h menu by mouse    F130h Task List
+//   F020h minimize   F070h vertical bar      F100h menu by key
+// With the mouse: F012h move, F093h system menu box, F095h menu bar.
 void sysCommand(Wnd *w, u16 cmd, u32 lp) {
     int x = (s16)LO(lp), y = (s16)HI(lp);
     switch (cmd & 0xfff0) {
@@ -1974,6 +2242,7 @@ void sysCommand(Wnd *w, u16 cmd, u32 lp) {
         if (cmd & 15) dragWindow(w, (cmd & 15) + 9, x, y);
         break;
     case 0xf010:
+        // Chosen in the menu: put the pointer on the caption, from where the user can drag.
         if (cmd == 0xf010 || cmd == 0xf011) {
             hostWarp((w->wr.l + w->wr.r) / 2, w->wr.t + 10);
             break;
@@ -2003,11 +2272,14 @@ void sysCommand(Wnd *w, u16 cmd, u32 lp) {
 }
 
 // ---- DefWindowProc
+//
+// What Windows does with a message that the program does not handle.
 u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
     switch (msg) {
     case WM_NCCREATE: return 1;
     case WM_NCCALCSIZE: {
         Rc q = getRc(lp);
+        // The right or lower edge has gone beyond 32767 and came back negative.
         if (q.r < q.l) q.r += 65536;
         if (q.b < q.t) q.b += 65536;
         putRc(lp, clientOf(w, q));
@@ -2015,6 +2287,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
     }
     case WM_NCHITTEST: return ncHit(w, (s16)LO(lp), (s16)HI(lp));
     case WM_NCPAINT: ncPaint(w); return 0;
+    // 1: go on. The caption changes its color.
     case WM_NCACTIVATE:
         w->act = wp;
         if (w->iconic())
@@ -2052,6 +2325,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
     case WM_ICONERASEBKGND: {
         DC *d = dcOf(wp);
         if (!d) return 0;
+        // On the desktop an icon has no background: FF00FEh (here 00BBGGRR) is made see-through later.
         if (w->iconic()) {
             if (w->parent == desk)
                 fillRect(d, {0, 0, 4000, 4000}, 0xfe00ff);
@@ -2060,6 +2334,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
             return 1;
         }
         u16 b = w->cls->brush;
+        // A brush up to 21 is a system color plus 1.
         if (!b) return 0;
         OP br = obj(b <= 21 ? sysBrush(b - 1) : b, OBrush);
         if (!br) return 0;
@@ -2071,6 +2346,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
         d->by = by;
         return 1;
     }
+    // Keep the size within the limits of WM_GETMINMAXINFO. Offsets 8, 10, 12: width, height, flags.
     case WM_WINDOWPOSCHANGING:
         if (!(r16(lp + 12) & 1) && ((w->style & WsThick) || !(w->style & (WsPopup | WsChild)))) {
             u16 h = w->h;
@@ -2081,6 +2357,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
             }
         }
         return 0;
+    // The older messages come from here: a program that handles this one gets no WM_MOVE and WM_SIZE.
     case WM_WINDOWPOSCHANGED: {
         u16 f = r16(lp + 12);
         u16 h = w->h;
@@ -2095,12 +2372,15 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
     case WM_ACTIVATE:
         if (wp && !w->iconic()) setFocus(w);
         return 0;
+    // The parent decides first. 1: activate.
     case WM_MOUSEACTIVATE:
         if (w->child() && w->parent != desk) {
             int r = LO(sendMsg(w->parent, msg, wp, lp));
             if (r) return r;
         }
         return 1;
+    // The parent may set the pointer first. For the edges k has the arrows by hit code: 32644 left and right,
+    // 32645 up and down, 32642 and 32643 the two diagonals; 32512 is the normal arrow.
     case WM_SETCURSOR: {
         if (w->child() && w->parent != desk)
             if (LO(sendMsg(w->parent, msg, wp, lp))) return 1;
@@ -2117,6 +2397,7 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
     case WM_NCLBUTTONDOWN: ncDown(w, wp, (s16)LO(lp), (s16)HI(lp), false); return 0;
     case WM_NCLBUTTONDBLCLK: ncDown(w, wp, (s16)LO(lp), (s16)HI(lp), wp == 2 || wp == 3); return 0;
     case WM_SYSCOMMAND: sysCommand(w, wp, lp); return 0;
+    // Off: nothing is drawn, the old picture stays. On: visible again.
     case WM_SETREDRAW:
         if (!wp) {
             if (w->parent != desk) w->style &= ~WsVisible;
@@ -2124,19 +2405,21 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
             w->style |= WsVisible;
             layout++;
         }
-        return 0; // off: nothing is drawn, the old picture stays; on: visible again
+        return 0;
     case WM_CANCELMODE:
         if (capture == w) capture = nullptr;
         return 0;
     case WM_CTLCOLOR: {
         DC *d = dcOf(wp);
         if (!d) return 0;
+        // Scroll bars (5) have the color of the bar, everything else that of a window.
         if (HI(lp) == 5) return sysBrush(0);
         d->text = sysColor(8);
         d->bk = sysColor(5);
         return sysBrush(5);
     }
     case WM_SYSKEYDOWN: {
+        // Alt alone opens the menu when it is released; -1 remembers that. F10 (79h) opens it at once.
         if (wp == 0x12 || wp == 0x79) {
             w->hot = -1;
             if (wp == 0x79) {
@@ -2147,9 +2430,11 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
         }
         w->hot = 0;
         topOf(w)->hot = 0;
+        // Alt+F4 (73h), unless the class has CS_NOCLOSE (200h).
         if (wp == 0x73 && (lp & 0x20000000)) {
             if (!(topOf(w)->cls->style & 0x200)) postMsg(topOf(w)->h, WM_SYSCOMMAND, 0xf060, 0);
         }
+        // Alt+Tab: the program window furthest back comes to the front, with the popup it had active.
         if (wp == 9 && (lp & 0x20000000)) {
             vector<Wnd *> v;
             for (Wnd *k : desk->kids)
@@ -2181,11 +2466,13 @@ u32 defWindow(Wnd *w, u16 msg, u16 wp, u32 lp) {
             postMsg(w->h, WM_SYSCOMMAND, 0xf120, 0);
             return 0;
         }
+        // Tab, Enter and Esc are no menu letters.
         if (wp == 9 || wp == 13 || wp == 27) return 0;
         if (wp == ' ' && w->child()) {
             sendMsg(w->parent, msg, wp, lp);
             return 0;
         }
+        // Alt with a letter: SC_KEYMENU, the letter goes along.
         postMsg(topOf(w)->h, WM_SYSCOMMAND, 0xf100, wp);
         return 0;
     case WM_VKEYTOITEM:
@@ -2202,7 +2489,14 @@ API(USER, DefWindowProc, "wwwl") {
     return w ? defWindow(w, a[1], a[2], a[3]) : 0;
 }
 
-// ---- cursors and icons: a block as in Windows: hot spot, size, row length, planes, bits; AND picture; XOR picture
+// ---- Cursors and icons
+//
+// Both are a block of global memory, laid out as in Windows because programs read it:
+//   0 hot spot x, y   4 width, height   8 bytes per row of the AND picture   10 planes   11 bits per pixel
+//   12 AND picture (1 bit per pixel), then XOR picture
+// A pixel becomes (screen AND a) XOR x. Rows are padded to 16 bits.
+
+// `an`, `xo`: the two pictures. The XOR picture has 1 or 24 bits, blue first. Returns the handle.
 static u16 makeIcon(const Surf &an, const Surf &xo, int hx, int hy, u16 owner) {
     int w = an.w, h = an.h, p1 = (w + 15) / 16 * 2, p2 = xo.mono ? p1 : (w * 3 + 1) & ~1;
     u16 g = galloc(2, 12 + (p1 + p2) * h, owner);
@@ -2229,6 +2523,8 @@ static u16 makeIcon(const Surf &an, const Surf &xo, int hx, int hy, u16 owner) {
     return g;
 }
 
+// The other way: reads such a block into two pictures. They belong to `hold`, not to the caller. false: not
+// an icon, or a size that cannot be right.
 static bool iconBits(u16 h, Surf *&an, Surf *&xo, int &hx, int &hy) {
     static std::map<u16, std::array<std::shared_ptr<Surf>, 2>> hold;
     FP p = glock(h);
@@ -2262,6 +2558,8 @@ static bool iconBits(u16 h, Surf *&an, Surf *&xo, int &hx, int &hy) {
     return true;
 }
 
+// Makes the block from a resource: a DIB that is twice as high as the icon, first the XOR picture with
+// colors, then the AND picture with 1 bit. A cursor has its hot spot in front, two words.
 static u16 iconFrom(const u8 *d, bool cursor, u16 owner) {
     int hx = 0, hy = 0;
     if (cursor) {
@@ -2275,6 +2573,7 @@ static u16 iconFrom(const u8 *d, bool cursor, u16 owner) {
     bool mono = false;
     int w, h, bpp;
     const u8 *bits = d + hd.size();
+    // The header of OS/2 has 12 bytes with 16-bit sizes. Correct the height in the copy hd.
     if (n == 12) {
         w = d[4] | d[5] << 8;
         h = (d[6] | d[7] << 8) / 2;
@@ -2291,6 +2590,7 @@ static u16 iconFrom(const u8 *d, bool cursor, u16 owner) {
     auto x = dibSurf(hd.data(), bits, nullptr, 0, &mono);
     if (!x) return 0;
     x->mono = bpp == 1;
+    // A header for the AND picture: 40 bytes, 1 bit per pixel, colors black and white.
     u8 mh[48] = {40};
     memcpy(mh + 4, &w, 4);
     memcpy(mh + 8, &h, 4);
@@ -2299,6 +2599,7 @@ static u16 iconFrom(const u8 *d, bool cursor, u16 owner) {
     memset(mh + 44, 255, 3);
     auto m = dibSurf(mh, bits + ((w * bpp + 31) / 32) * 4 * h, nullptr, 0);
     m->mono = true;
+    // An icon has its hot spot in the middle.
     if (!cursor) {
         hx = w / 2;
         hy = h / 2;
@@ -2306,7 +2607,10 @@ static u16 iconFrom(const u8 *d, bool cursor, u16 owner) {
     return makeIcon(*m, *x, hx, hy, owner);
 }
 
-static int bestIcon(const u8 *g, bool cursor) { // of the pictures in an icon group: 32 dots, 16 colours
+// Chooses from a group of icons the picture nearest to 32 pixels and 16 colors; of a group of cursors the
+// first. A group is 6 bytes with the count at the end, then 14 bytes for each picture: width, height, number
+// of colors, ..., and the resource number at offset 12, which is returned.
+static int bestIcon(const u8 *g, bool cursor) {
     int cnt = g[4] | g[5] << 8, best = 0, sc = 1 << 30;
     for (int i = 0; i < cnt; i++) {
         const u8 *e = g + 6 + i * 14;
@@ -2323,6 +2627,8 @@ static int bestIcon(const u8 *g, bool cursor) { // of the pictures in an icon gr
     return (g + 6 + best * 14)[12] | (g + 6 + best * 14)[13] << 8;
 }
 
+// Resource types: 12, 14 group of cursors and icons; 1, 3 the pictures. The same resource always gives the
+// same handle, as long as its memory exists.
 u16 loadIcon(Module *m, const RName &n, bool cursor) {
     static std::map<std::pair<Module *, string>, u16> cache;
     if (!m) m = findModule("DISPLAY");
@@ -2354,13 +2660,17 @@ void setCursor(u16 h) {
     for (int y = 0; y < std::min(32, a->h); y++)
         for (int x = 0; x < std::min(32, a->w); x++) {
             u32 A = a->row(y)[x], X = b->row(y)[x];
+            // Black on white, see-through (AND 1, XOR 0) or inverted. The Mac's pointer cannot invert: use
+            // black.
             (*p)[y * 32 + x] = A ? (X ? 0xff000000 : 0) : 0xff000000 | X;
         }
     hostCursor(p, hx, hy);
 }
 
-// ---- showing the windows on the Mac
-void drawDesktop() { // the background colour and the wallpaper
+// ---- Showing the windows on the Mac
+//
+// Fills the desktop picture: background color and wallpaper from [desktop] in WIN.INI. "(None)" means none.
+void drawDesktop() {
     if (screenSurf->w != scrW || screenSurf->h != scrH) screenSurf = std::make_shared<Surf>(scrW, scrH);
     Surf &s = *screenSurf;
     std::fill(s.px.begin(), s.px.end(), swapRB(cols[1]));
@@ -2376,6 +2686,9 @@ void drawDesktop() { // the background colour and the wallpaper
     size_t n;
     while ((n = fread(t, 1, sizeof t, q))) b.insert(b.end(), t, t + n);
     fclose(q);
+
+    // A .BMP: "BM", at 10 where the pixels start, at 14 the DIB header: size, width, height, planes, bits (at
+    // 28), compression.
     if (b.size() < 54 || b[0] != 'B' || b[1] != 'M') return;
     u32 off;
     memcpy(&off, &b[10], 4);
@@ -2389,6 +2702,7 @@ void drawDesktop() { // the background colour and the wallpaper
     memcpy(&comp, &b[30], 4);
     int bpp = b[28];
     if (bw <= 0 || bh <= 0 || bw > 16384 || bh > 16384) return;
+    // The size can be checked only without compression; some spare bytes are behind the data for the rest.
     if (!comp && off + (size_t)((bw * bpp + 31) / 32) * 4 * bh > b.size()) return;
     b.resize(b.size() + 65536);
     auto m = dibSurf(&b[14], &b[off], nullptr, 0);
@@ -2406,9 +2720,12 @@ void drawDesktop() { // the background colour and the wallpaper
         }
 }
 
-static bool sceneReset = true, sceneAgain; // send all pictures; all places
+// sceneReset: send the Mac all pictures again. sceneAgain: send all places again.
+static bool sceneReset = true, sceneAgain;
 
-static void switchMode() { // seamless or classic, or another size of the desktop
+// Carries out InMode: changes between seamless and classic, or changes the size of the desktop. Windows that
+// no longer fit are moved back onto it.
+static void switchMode() {
     wantMode = false;
     bool to = !modeIn.hwnd;
     if (to != classic) {
@@ -2442,12 +2759,14 @@ static void switchMode() { // seamless or classic, or another size of the deskto
             if (dy > 0) dy = 0;
             return r.off(dx, dy);
         };
+        // The place to return to must fit as well.
         if (w->style & (WsMin | WsMax)) w->normal = inside(w->normal);
         Rc r = w->wr;
         if (w->iconic()) {
             w->minX = -1;
             r = iconPlace(w);
         } else if (w->style & WsMax) {
+            // Maximized windows and icons get the place they would have on a new screen.
             MinMax m = minMax(w);
             if (!W(h)) continue;
             r = {m.mx, m.my, m.mx + m.mw, m.my + m.mh};
@@ -2457,7 +2776,9 @@ static void switchMode() { // seamless or classic, or another size of the deskto
     }
 }
 
-// The classic desktop goes to the Mac as separate pictures, one for each window: a moved window needs no new picture
+// The classic desktop goes to the Mac as separate pictures, one for each window: a window that only moved
+// needs no new picture. `shown` is what was sent last (size, then handle and place of each window), `sent`
+// whose picture.
 static void presentDesk() {
     static vector<int> shown;
     static std::map<u16, std::shared_ptr<Surf>> sent;
@@ -2489,9 +2810,11 @@ static void presentDesk() {
     hostScene(std::move(v), bg ? std::make_shared<vector<u32>>(screenSurf->px) : nullptr, scrW, scrH);
 }
 
+// Seamless mode sends each window that changed, then the order.
 void present(bool force) {
     static u32 last;
     static u32 lastLayout;
+    // A program that is still being loaded is not ready to show anything.
     if (cur && cur->started == false) return;
     u32 now = msNow();
     if (!force && now - last < 12) return;
@@ -2526,11 +2849,13 @@ void present(bool force) {
     }
 }
 
+// The Mac moved a window by itself (hostDrag): tell it all places again.
 void presentAgain() {
     sceneAgain = true;
     for (Wnd *w : desk->kids) w->shown = {};
-} // the Mac moved a window by itself: tell it all places again
+}
 
+// The whole desktop in one picture, for screenshots of the tests: from the last window to the first.
 void compose(vector<u32> &o) {
     o = screenSurf->px;
     for (size_t i = desk->kids.size(); i--;) {
@@ -2555,6 +2880,7 @@ void compose(vector<u32> &o) {
     }
 }
 
+// Prints the tree of windows, for the script command "windows".
 void dumpTree(Wnd *w, int depth) {
     fprintf(stderr, "%*s%04x %s \"%s\" %d,%d %dx%d client %d,%d %dx%d style %08x id %d%s\n", depth * 2, "",
         w->h, w->cls ? w->cls->name.c_str() : "desktop", w->text.substr(0, 40).c_str(), w->wr.l, w->wr.t,
@@ -2563,10 +2889,13 @@ void dumpTree(Wnd *w, int depth) {
     for (Wnd *k : w->kids) dumpTree(k, depth + 1);
 }
 
+// The idle task is no program. It runs when no other has work, and belongs to the desktop and to MMSYSTEM's
+// window.
 Task *idleTaskOf() {
     return allTasks()[0];
 }
 
+// Its loop: input, posted messages, timers, then the requests from the Mac. Returns when Windows ends.
 void idleLoop() {
     for (;;) {
         pumpInput();
@@ -2588,17 +2917,19 @@ void idleLoop() {
             runText.clear();
             string why, path = upper(s.substr(0, s.find(' ')));
             size_t k = path.rfind('\\');
+            // Like Program Manager: the program starts in its own folder.
             string dir = swapDir(
                 path.compare(0, 3, "C:\\") || k == string::npos || k < 3 ? "WINDOWS" : path.substr(3, k - 3));
             u32 ok = winExec(s, 1, &why);
             swapDir(dir);
-            if (ok < 32) // like Program Manager: the program starts in its own folder
-                appError("Windows", "Cannot start " + s);
+            if (ok < 32) appError("Windows", "Cannot start " + s);
             continue;
         }
+        // Quit: every window was asked to close. Done when only this task is left.
         if (wantQuit && allTasks().size() == 1) return;
         cur->ready = false;
         if (switchTasks()) continue;
+        // Without windows on the Mac the test script goes on, and its end is the end of Windows.
         if (headless && allTasks().size() == 1) {
             present(true);
             if (!hostScript()) return;
@@ -2608,22 +2939,26 @@ void idleLoop() {
     }
 }
 
+// Shows an error, in the log and as a message box if that is possible already.
 void appError(const string &title, const string &text) {
     fprintf(stderr, "%s: %s\n", title.c_str(), text.c_str());
     if (cur->u && desk) messageBox(nullptr, text, title, 0x10);
 }
 
-// ---- tasks and start
+// ---- Tasks and start
 void userTaskNew(Task *t) {
     t->u = new TaskUser;
 }
 
+// A module leaves memory: forget its classes. The Cls objects stay, because windows may still point to them.
 void userModuleEnd(Module *m) {
     classes.erase(
         std::remove_if(classes.begin(), classes.end(), [&](Cls *k) { return !k->sys && k->mod == m; }),
         classes.end());
 }
 
+// A program has ended: remove its windows, timers and hooks. Its code must not run any more, so its windows
+// get our DefWindowProc first. The search starts again after each window, because others may go with it.
 void userTaskEnd(Task *t) {
     for (bool again = true; again;) {
         again = false;
@@ -2648,7 +2983,9 @@ void userTaskEnd(Task *t) {
     hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [&](Hook &k) { return k.t == t; }), hooks.end());
 }
 
+// Colors, the desktop and the built-in classes.
 void userInit() {
+    // The names in [colors] of WIN.INI, in the order of the color numbers; the value is "red green blue".
     static const char *cn[] = {"Scrollbar", "Background", "ActiveTitle", "InactiveTitle", "Menu", "Window",
         "WindowFrame", "MenuText", "WindowText", "TitleText", "ActiveBorder", "InactiveBorder",
         "AppWorkspace", "Hilight", "HilightText", "ButtonFace", "ButtonShadow", "GrayText", "ButtonText",
@@ -2668,6 +3005,8 @@ void userInit() {
     wnds[0x100] = desk;
     drawDesktop();
 
+    // Name, procedure, style, extra bytes, cursor (32512 arrow, 32513 text), background as a color plus 1.
+    // #32770 is a dialog, #32768 a menu, #32769 the desktop.
     struct K {
         const char *n, *p;
         int style, x;
@@ -2697,15 +3036,20 @@ void userInit() {
     }
 }
 
-// ==== the functions
+// ==== the functions that programs call
+
+// Declares w, the window whose handle is argument i. Without such a window the function returns 0.
 #define WA(i)                                                                                                \
     Wnd *w = W(a[i]);                                                                                        \
     if (!w) return 0
 
+// A class name, or an atom if the pointer has no selector.
 static string clsName(FP p) {
     return HI(p) ? gstr(p) : atomName(0, LO(p));
 }
 
+// WNDCLASS: 0 style, 2 procedure, 6 class extra, 8 window extra, 10 instance, 12 icon, 14 cursor, 16 brush,
+// 18 menu name, 22 class name. A name that exists already in the module is refused.
 static u32 regClass(FP p) {
     string n = clsName(r32(p + 22));
     if (n.empty()) return 0;
@@ -2774,6 +3118,9 @@ API(USER, GetClassName, "wpw") {
     return a[2] ? std::min<int>(n.size(), a[2] - 1) : 0;
 }
 
+// For the four functions below. i from 0: the extra bytes; below 0: a GCW_ or GCL_ number. n: 2 or 4 bytes.
+// Returns the old value. -8 menu, -10 brush, -12 cursor, -14 icon, -16 module, -18 and -20 extra sizes, -24
+// procedure, -26 style, -32 atom.
 static u32 clsWord(Wnd *w, int i, bool set, u32 v, int n) {
     Cls *k = w->cls;
     if (!k) return 0;
@@ -2841,6 +3188,7 @@ API(USER, SetClassLong, "wwl") {
     return clsWord(w, a.s(1), true, a[2], 4);
 }
 
+// A title without a selector is a number and is kept as text, for example "#5".
 API(USER, CreateWindow, "pplwwwwwwwp") {
     Wnd *w = createWindow(clsName(a[0]),
         HI(a[1])   ? gstr(a[1])
@@ -2884,6 +3232,7 @@ API(USER, UpdateWindow, "w") {
     return 1;
 }
 
+// x, y relative to the parent, as programs give them, become a rectangle on the screen.
 static Rc fromParent(Wnd *w, int x, int y, int cx, int cy) {
     int px = w->parent == desk || !w->parent ? 0 : w->parent->cr.l,
         py = w->parent == desk || !w->parent ? 0 : w->parent->cr.t;
@@ -2903,6 +3252,7 @@ API(USER, SetWindowPos, "wwwwwww") {
     return 1;
 }
 
+// Several SetWindowPos in one go. We keep the calls and do them one after the other at the end.
 static std::map<u16, vector<std::array<int, 7>>> defers;
 static u16 deferNext = 1;
 
@@ -2981,6 +3331,8 @@ API(USER, MapWindowPoints, "wwpw") {
     return 0;
 }
 
+// The outside of a window for a given client area. It does not know how many rows the menu
+// needs and takes one, 18 pixels.
 static Rc adjust(Rc r, u32 st, bool menu, u32 ex) {
     Wnd t;
     t.style = st;
@@ -3031,6 +3383,7 @@ API(USER, IsChild, "ww") {
     return p && w && w != p && isDesc(w, p);
 }
 
+// Returns whether the window was disabled before.
 API(USER, EnableWindow, "ww") {
     WA(0);
     bool was = !w->enabled(), on = a[1];
@@ -3054,6 +3407,7 @@ API(USER, GetParent, "w") {
                                               : 0;
 }
 
+// The place relative to the parent stays the same.
 API(USER, SetParent, "ww") {
     WA(0);
     Wnd *p = W(a[1]);
@@ -3067,6 +3421,7 @@ API(USER, SetParent, "ww") {
     w->parent = p;
     p->kids.insert(p->kids.begin(), w);
     shift(w, x + (p == desk ? 0 : p->cr.l) - w->wr.l, y + (p == desk ? 0 : p->cr.t) - w->wr.t);
+    // Now on the desktop: it needs a picture of its own.
     if (p == desk && !w->surf)
         w->surf = std::make_shared<Surf>(std::max(1, w->wr.w()), std::max(1, w->wr.h()));
     layout++;
@@ -3087,6 +3442,7 @@ API(USER, GetTopWindow, "w") {
     return w && !w->kids.empty() ? w->kids[0]->h : 0;
 }
 
+// k: 0 first, 1 last, 2 next, 3 previous of the siblings, 4 owner, 5 first child.
 static u32 getWindow(Wnd *w, int k) {
     if (!w) return 0;
     if (k == 5) return w->kids.empty() ? 0 : w->kids[0]->h;
@@ -3145,6 +3501,8 @@ API(USER, FindWindow, "pp") {
     return 0;
 }
 
+// Calls the program for each handle until it returns 0. The list is made before, since windows may go
+// meanwhile.
 static u32 enumW(const vector<u16> &v, FP proc, u32 lp) {
     for (u16 h : v)
         if (W(h) && !LO(callProc(proc, {h, HI(lp), LO(lp)}, cur->inst))) return 0;
@@ -3191,6 +3549,7 @@ API(USER, SetWindowText, "wp") {
 
 API(USER, GetWindowText, "wpw") {
     WA(0);
+    // Another program is not asked; we give the title.
     if (w->task != cur) {
         pstr(a[1], w->text, a[2]);
         return std::min<int>(w->text.size(), a[2]);
@@ -3203,6 +3562,8 @@ API(USER, GetWindowTextLength, "w") {
     return sendMsg(w, WM_GETTEXTLENGTH);
 }
 
+// As clsWord, for a window: -4 procedure, -6 instance, -8 parent or owner, -12 id, -16 style, -20 extended
+// style.
 static u32 wndLong(Wnd *w, int i, bool set, u32 v, int n) {
     if (i >= 0) {
         if (i + n > (int)w->extra.size()) {
@@ -3235,6 +3596,7 @@ static u32 wndLong(Wnd *w, int i, bool set, u32 v, int n) {
     case -16:
         o = w->style;
         if (set) {
+            // Visible or not is changed by ShowWindow alone.
             w->style = (v & ~WsVisible) | (w->style & WsVisible);
             layout++;
         }
@@ -3267,6 +3629,7 @@ API(USER, SetWindowLong, "wwl") {
     return wndLong(w, a.s(1), true, a[2], 4);
 }
 
+// Properties are kept under their name in capitals.
 static string pkey(FP p) {
     return upper(HI(p) ? gstr(p) : atomName(0, LO(p)));
 }
@@ -3303,6 +3666,8 @@ API(USER, EnumProps, "wp") {
     return 1;
 }
 
+// WINDOWPLACEMENT: 0 length, 2 flags (1 icon place is set, 2 restore to full size), 4 show command, 6 icon
+// place, 10 place when maximized, 14 normal place. Relative to the parent.
 API(USER, GetWindowPlacement, "wp") {
     WA(0);
     FP p = a[1];
@@ -3336,6 +3701,7 @@ API(USER, SetWindowPlacement, "wp") {
     return 1;
 }
 
+// The undocumented older pair of the same: rectangle and icon place. Returns the show command.
 API(USER, GetInternalWindowPos, "wpp") {
     WA(0);
     int px = w->parent == desk ? 0 : w->parent->cr.l, py = w->parent == desk ? 0 : w->parent->cr.t;
@@ -3369,6 +3735,8 @@ API(USER, FlashWindow, "ww") {
     return o;
 }
 
+// Icons side by side from the bottom left, 75 x 66 pixels each, as in iconPlace. The one furthest back
+// comes first.
 API(USER, ArrangeIconicWindows, "w") {
     WA(0);
     Rc p = w->cr;
@@ -3386,7 +3754,9 @@ API(USER, ArrangeIconicWindows, "w") {
     return 66;
 }
 
-// messages
+// ---- Messages
+//
+// MSG in the program's memory, 18 bytes: window, message, wParam, lParam (6), time (10), pointer x, y (14).
 static void putMsg(FP p, const Msg &m) {
     w16(p, m.hwnd);
     w16(p + 2, m.msg);
@@ -3401,6 +3771,7 @@ static Msg takeMsg(FP p) {
     return {r16(p), r16(p + 2), r16(p + 4), r32(p + 6), r32(p + 10), (s16)r16(p + 14), (s16)r16(p + 16)};
 }
 
+// The WH_GETMESSAGE hook may look at a message and change it, just before the program gets it.
 static void getHook(FP p) {
     if (FP hk = hookOf(3)) callProc(hk, {0, 0, HI(p), LO(p)}, cur->inst);
 }
@@ -3413,6 +3784,7 @@ API(USER, GetMessage, "pwww") {
     return m.msg != WM_QUIT;
 }
 
+// The last argument: bit 0 is PM_REMOVE.
 API(USER, PeekMessage, "pwwww") {
     Msg m;
     if (!getMsg(m, a[1], a[2], a[3], a[4] & 1, false)) return 0;
@@ -3486,6 +3858,8 @@ API(USER, CallWindowProc, "pwwwl") {
         w && w->inst ? w->inst : cur->inst, true);
 }
 
+// Is this program working on a message from another one? ReplyMessage lets the sender go on before it is
+// done.
 API(USER, InSendMessage, "") {
     return !cur->u->doing.empty();
 }
@@ -3519,6 +3893,7 @@ API(USER, GetMessageExtraInfo, "") {
     return 0;
 }
 
+// The same text gives every program the same number, C000h and up.
 API(USER, RegisterWindowMessage, "p") {
     return atomAdd(0, gstr(a[0]));
 }
@@ -3527,6 +3902,7 @@ API(USER, InitApp, "w") {
     return 1;
 }
 
+// Bits: 1 key, 2 mouse moved, 4 button, 8 posted, 16 timer, 32 paint. The upper word is what waits now.
 API(USER, GetQueueStatus, "w") {
     pumpInput();
     TaskUser *u = cur->u;
@@ -3547,6 +3923,7 @@ API(USER, GetInputState, "") {
     return 0;
 }
 
+// Without a window we choose the number.
 API(USER, SetTimer, "wwwp") {
     u16 id = a[1];
     if (!a[0]) {
@@ -3563,6 +3940,7 @@ API(USER, KillTimer, "ww") {
     return timers.size() < n;
 }
 
+// Timers that send WM_SYSTIMER.
 API(USER, SetSystemTimer, "wwwp") {
     setTimer(a[0], a[1], a[2], a[3], true);
     return a[1];
@@ -3585,10 +3963,15 @@ API(USER, GetTimerResolution, "") {
     return 1000;
 }
 
-// hooks
+// ---- Hooks
+//
+// The older functions name a hook by its procedure, the newer ones (3.1) by a handle. Several hooks of a type
+// form a chain: the newest is called, and it calls the one before it.
 API(USER, SetWindowsHook, "wp") {
     static u16 n = 0x3000;
     FP o = hookOf(a.s(0));
+    // Hooks for one program only: dialogs and menus, keyboard, GetMessage, SendMessage. The others are for
+    // all.
     hooks.push_back({a.s(0), a[1], a.s(0) >= 5 || a.s(0) == 0 || a.s(0) == 1 ? nullptr : cur, ++n});
     return o;
 }
@@ -3617,6 +4000,7 @@ API(USER, UnhookWindowsHookEx, "l") {
     return 0;
 }
 
+// The program keeps the address of the next procedure and passes a pointer to it.
 API(USER, DefHookProc, "wwlp") {
     FP p = HI(a[3]) ? r32(a[3]) : 0;
     return HI(p) ? callProc(p, {(u16)a[0], (u16)a[1], HI(a[2]), LO(a[2])}, cur->inst) : 0;
@@ -3634,6 +4018,7 @@ API(USER, CallNextHookEx, "lwwl") {
     return 0;
 }
 
+// Hook -1 is for dialogs and menus of this program, 6 for those of all.
 bool callFilter(int code, const Msg &m) {
     FP hk = hookOf(-1);
     if (!hk) hk = hookOf(6);
@@ -3647,7 +4032,7 @@ API(USER, CallMsgFilter, "pw") {
     return callFilter(a[1], takeMsg(a[0]));
 }
 
-// focus, capture, keys
+// ---- Focus, capture, keys
 API(USER, SetFocus, "w") {
     u16 o = focus ? focus->h : 0;
     Wnd *w = W(a[0]);
@@ -3701,11 +4086,13 @@ API(USER, SwitchToThisWindow, "ww") {
     return 0;
 }
 
+// Bit 15 the key is down (the byte below it follows), bit 0 its toggle state.
 API(USER, GetKeyState, "w") {
     u8 k = keys[a[0] & 255];
     return (k & 0x80 ? 0xff80 : 0) | (k & 1);
 }
 
+// Bit 15 down now, bit 0 pressed since the last call.
 API(USER, GetAsyncKeyState, "w") {
     pumpInput();
     u8 &t = tapped[a[0] & 255];
@@ -3738,6 +4125,7 @@ API(USER, SetCursorPos, "ww") {
     return 0;
 }
 
+// The pointer is never confined.
 API(USER, ClipCursor, "p") {
     return 0;
 }
@@ -3773,7 +4161,7 @@ API(USER, SwapMouseButton, "w") {
     return 0;
 }
 
-// painting
+// ---- Painting
 API(USER, GetDC, "w") {
     Wnd *w = a[0] ? W(a[0]) : desk;
     return w ? getDC(w) : 0;
@@ -3784,6 +4172,7 @@ API(USER, GetWindowDC, "w") {
     return w ? getDC(w, 2) : 0;
 }
 
+// Of the flags only 1 (DCX_WINDOW) matters here.
 API(USER, GetDCEx, "wwl") {
     Wnd *w = a[0] ? W(a[0]) : desk;
     return w ? getDC(w, a[2] & 1 ? 2 : 1) : 0;
@@ -3799,6 +4188,7 @@ API(USER, WindowFromDC, "w") {
     return d ? d->hwnd : 0;
 }
 
+// PAINTSTRUCT, 32 bytes: 0 the DC, 2 the background still has to be erased, 4 the rectangle to paint.
 API(USER, BeginPaint, "wp") {
     WA(0);
     Rc r;
@@ -3817,6 +4207,7 @@ API(USER, EndPaint, "wp") {
     return 1;
 }
 
+// Client coordinates to the screen, where update regions are kept.
 static Rgn toScreen(Wnd *w, Rgn r) {
     r.move(w->cr.l, w->cr.t);
     return r;
@@ -3867,6 +4258,7 @@ API(USER, ValidateRgn, "ww") {
     return 0;
 }
 
+// With the last argument the background is erased as well.
 API(USER, GetUpdateRect, "wpw") {
     WA(0);
     if (HI(a[1])) putRc(a[1], w->upd.empty() ? Rc{} : w->upd.box().off(-w->cr.l, -w->cr.t));
@@ -3892,6 +4284,7 @@ API(USER, ExcludeUpdateRgn, "ww") {
     return 1;
 }
 
+// Flags: 1 invalidate, 4 erase, 8 validate, 40h not the children, 100h paint now.
 API(USER, RedrawWindow, "wpww") {
     Wnd *w = a[0] ? W(a[0]) : desk;
     if (!w) return 0;
@@ -3915,14 +4308,16 @@ API(USER, LockWindowUpdate, "w") {
     return 1;
 }
 
-static void scrollBits(
-    DC *d, Rc area, const Rc *clip, int dx, int dy, Rgn *upd) { // area and clip in device units
+// Moves a part of the picture by dx, dy. area, clip: device units. upd: receives what is uncovered and must
+// be painted. The copy is needed because source and target overlap.
+static void scrollBits(DC *d, Rc area, const Rc *clip, int dx, int dy, Rgn *upd) {
     if (!d->s) return;
     Rc r = clip ? isect(area, *clip) : area;
     Rgn v = d->vis;
     v.move(-d->ox, -d->oy);
     if (d->clipped) v = combine(v, d->clip, 1);
     v = combine(v, Rgn(clip ? *clip : area), 1);
+    // Only pixels that are visible can be moved, and only to where drawing is allowed (ok).
     Rgn src = combine(v, Rgn(area), 1), dst = src;
     dst.move(dx, dy);
     Rgn ok = combine(dst, v, 1);
@@ -3952,6 +4347,8 @@ API(USER, ScrollDC, "wwwppwp") {
     return 1;
 }
 
+// Scrolls a window. kids: move the children too. out: the uncovered part. inval: add it to the update region.
+// Returns 1 nothing uncovered, 2 one rectangle, 3 more.
 static u32 scrollWnd(
     Wnd *w, int dx, int dy, const Rc *area, const Rc *clip, bool kids, Rgn *out, bool inval, bool erase) {
     if (caretWnd == w) showCaret(false);
@@ -3964,6 +4361,7 @@ static u32 scrollWnd(
     scrollBits(d, a, clip, dx, dy, &u);
     (DcState &)*d = keep;
     releaseDC(h);
+    // What was waiting to be painted moves along.
     Rgn pend = w->upd;
     if (!pend.empty()) {
         Rgn q = combine(pend, Rgn(a.off(w->cr.l, w->cr.t)), 1);
@@ -4015,10 +4413,12 @@ API(USER, ScrollWindowEx, "wwwppwpw") {
     return v;
 }
 
+// For metafile.h: a brush as in FillRect.
 u16 sysBrushOf(u16 h) {
     return h && h <= 21 ? sysBrush(h - 1) : h;
 }
 
+// Rectangles come in logical units, lp2dp makes them pixels. A brush up to 21 is a system color plus 1.
 API(USER, FillRect, "wpw") {
     DC *d = dcOf(a[0]);
     if (!d) return 0;
@@ -4031,6 +4431,7 @@ API(USER, FillRect, "wpw") {
     return 1;
 }
 
+// Always one pixel wide.
 API(USER, FrameRect, "wpw") {
     DC *d = dcOf(a[0]);
     if (!d) return 0;
@@ -4066,6 +4467,7 @@ API(USER, DrawFocusRect, "wp") {
     return 1;
 }
 
+// The caret starts hidden. a[1]: 0 solid, 1 gray (drawn solid too), or a bitmap.
 API(USER, CreateCaret, "wwww") {
     WA(0);
     caretDraw(false);
@@ -4124,6 +4526,7 @@ API(USER, SetCaretBlinkTime, "w") {
     return 0;
 }
 
+// For our edit control: the caret of window w at x, y; nullptr takes it away.
 void caretFor(Wnd *w, int x, int y, int cw, int h) {
     if (!w) {
         caretDraw(false);
@@ -4150,6 +4553,7 @@ API(USER, GetSysColor, "w") {
     return sysColor(a[0]);
 }
 
+// Changes the brushes in place, so handles that programs hold show the new colors.
 API(USER, SetSysColors, "wpp") {
     for (u32 i = 0; i < a[0]; i++) {
         u16 k = r16(a[1] + i * 2);
@@ -4194,6 +4598,8 @@ API(USER, DrawIcon, "wwww") {
     return 1;
 }
 
+// Arguments: instance, width, height, planes, bits, AND picture, XOR picture. Pictures with 1 or 24 bits;
+// with others the XOR picture stays black.
 API(USER, CreateIcon, "wwwwwpp") {
     int w = a[1], h = a[2], bpp = a[4], pl = a[3], p1 = (w + 15) / 16 * 2;
     Surf an(w, h, true), xo(w, h, bpp * pl == 1);
@@ -4215,6 +4621,7 @@ API(USER, CreateIcon, "wwwwwpp") {
     return makeIcon(an, xo, w / 2, h / 2, cur->tdb);
 }
 
+// Arguments: instance, hot spot x, y, width, height, AND picture, XOR picture.
 API(USER, CreateCursor, "wwwwwpp") {
     int w = a[3], h = a[4], p1 = (w + 15) / 16 * 2;
     Surf an(w, h, true), xo(w, h, true);
@@ -4227,6 +4634,7 @@ API(USER, CreateCursor, "wwwwwpp") {
     return makeIcon(an, xo, a[1], a[2], cur->tdb);
 }
 
+// Icons and cursors stay until their owner is gone.
 API(USER, DestroyIcon, "w") {
     return 1;
 }
@@ -4258,6 +4666,7 @@ API(USER, GetInternalIconHeader, "pp") {
     return 1;
 }
 
+// Gives the sizes and the addresses of the parts: header, AND picture, XOR picture.
 API(USER, DumpIcon, "pppp") {
     FP p = a[0];
     int h = r16(p + 6), p1 = r16(p + 8), p2 = (r16(p + 4) * r8(p + 11) + 15) / 16 * 2 * r8(p + 10);
@@ -4267,6 +4676,7 @@ API(USER, DumpIcon, "pppp") {
     return p1 * h | p2 * h << 16;
 }
 
+// The resource is a DIB with a header of 40 or 12 bytes; the one of Windows 2 is not supported.
 API(USER, LoadBitmap, "wp") {
     Module *m = a[0] ? modOf(a[0]) : findModule("DISPLAY");
     const u8 *p = resData(m, findRes(m, rid(2), rname(a[1])));
@@ -4284,12 +4694,19 @@ API(USER, LoadBitmap, "wp") {
     return bitmapFrom(s);
 }
 
-// clipboard
+// ---- Clipboard
+//
+// Formats: 1 text, 2 bitmap, 7 text in the DOS character set, 9 palette, C000h and up registered by name.
+// Handle 0 means that the owner makes the data when someone asks (WM_RENDERFORMAT). Text is shared with the
+// Mac.
+
+// clips: format to handle. clipOrder: the formats in the order they were set. clipView: the first viewer.
 static Wnd *clipOpen, *clipOwner;
 static std::map<u16, u16> clips;
 static vector<u16> clipOrder;
 static u16 clipView;
 
+// Takes over new text from the Mac, with CR LF as line ends. It replaces everything.
 static void clipSync() {
     string s;
     if (hostText(s)) {
@@ -4327,6 +4744,7 @@ API(USER, CloseClipboard, "") {
 API(USER, EmptyClipboard, "") {
     if (clipOwner && W(clipOwner->h)) sendMsg(clipOwner, WM_DESTROYCLIPBOARD);
     for (auto &e : clips) {
+        // Bitmaps and palettes are GDI objects, not memory.
         if (e.second && e.first != 2 && e.first != 9) gfree(e.second);
     }
     clips.clear();
@@ -4339,6 +4757,7 @@ API(USER, SetClipboardData, "ww") {
     if (!clips.count(a[0])) clipOrder.push_back(a[0]);
     clips[a[0]] = a[1];
     if (a[1] && a[0] != 2 && a[0] != 9) {
+        // The data must outlive the program that put it there.
         gsetowner(a[1], 0xffff);
     }
     if ((a[0] == 1 || a[0] == 7) && a[1]) {
@@ -4353,6 +4772,7 @@ API(USER, SetClipboardData, "ww") {
 static u16 clipGet(u16 f) {
     auto it = clips.find(f);
     if (it == clips.end()) {
+        // The two kinds of text stand in for each other.
         if (f == 1 && clips.count(7)) return clipGet(7);
         if (f == 7 && clips.count(1)) return clipGet(1);
         return 0;
@@ -4432,6 +4852,7 @@ API(USER, GetPriorityClipboardFormat, "pw") {
     return clips.empty() ? 0 : -1;
 }
 
+// For our edit control.
 string clipText() {
     clipSync();
     u16 h = clipGet(1);
@@ -4455,7 +4876,7 @@ void clipSetText(const string &s) {
     if (clipView) sendH(clipView, WM_DRAWCLIPBOARD);
 }
 
-// rectangles and small things
+// ---- Rectangles and small things
 API(USER, SetRect, "pwwww") {
     putRc(a[0], {a.s(1), a.s(2), a.s(3), a.s(4)});
     return 0;
@@ -4494,6 +4915,7 @@ API(USER, UnionRect, "ppp") {
     return !r.empty();
 }
 
+// a without b, but only if the rest is a rectangle again. Otherwise a stays as it is.
 API(USER, SubtractRect, "ppp") {
     Rc x = getRc(a[1]), y = isect(x, getRc(a[2]));
     if (!y.empty()) {
@@ -4531,10 +4953,12 @@ API(USER, MessageBeep, "w") {
     return 1;
 }
 
+// Always 90 percent free.
 API(USER, GetFreeSystemResources, "w") {
     return 90;
 }
 
+// Asks all other programs; one that answers 0 stops it. Then the app ends, it does not return.
 API(USER, ExitWindows, "lw") {
     vector<u16> l;
     for (Wnd *w : desk->kids)
@@ -4554,6 +4978,9 @@ API(USER, ExitWindows, "lw") {
     return 0;
 }
 
+// 1 beep, 5 border, 10 key speed, 13 and 24 icon spacing, 14 and 16 screen saver, 22 key delay, 25 wrap icon
+// titles, 27 menus to the left, 31 font of icon titles, 35 fast Alt+Tab. Setting (the other numbers) has no
+// effect.
 API(USER, SystemParametersInfo, "wwpw") {
     switch (a[0]) {
     case 1: w16(a[2], 1); return 1;
@@ -4570,6 +4997,7 @@ API(USER, SystemParametersInfo, "wwpw") {
         return 1;
     case 25: w16(a[2], 1); return 1;
     case 27: w16(a[2], 0); return 1;
+    // LOGFONT, 50 bytes: 0 height, 8 weight, 17 pitch and family, 18 name.
     case 31: {
         FP p = a[2];
         memset(gp(p, 50), 0, 50);
@@ -4584,6 +5012,7 @@ API(USER, SystemParametersInfo, "wwpw") {
     return 1;
 }
 
+// Starts WINHELP.EXE if it does not run yet and sends it the request in shared memory.
 API(USER, WinHelp, "wpwl") {
     string f = gstr(a[1]);
     u16 cmd = a[2];
@@ -4592,8 +5021,10 @@ API(USER, WinHelp, "wpwl") {
     for (Wnd *k : desk->kids)
         if (same(k->cls->name, "MS_WINHELP")) hw = k;
     if (!hw) {
+        // HELP_QUIT: nothing to do.
         if (cmd == 2) return 1;
         winExec("winhelp.exe -x", 1);
+        // Let it run until its window is there.
         for (int i = 0; i < 20 && !hw; i++) {
             for (Wnd *k : desk->kids)
                 if (same(k->cls->name, "MS_WINHELP")) hw = k;
@@ -4602,6 +5033,8 @@ API(USER, WinHelp, "wpwl") {
         if (!hw) return 0;
     }
     string key;
+    // The block: 0 length, 2 command, 4 number, 12 offset of the file name, 14 offset of a keyword, then the
+    // texts. Commands with a text: 101h keyword, 105h part of a keyword, 102h macro.
     if (cmd == 0x101 || cmd == 0x105 || cmd == 0x102) key = gstr(dt);
     int n = 16 + f.size() + 1 + key.size() + 1;
     u16 g = galloc(0x2002, n, 0xffff);
@@ -4620,8 +5053,11 @@ API(USER, WinHelp, "wpwl") {
     return r ? 1 : 1;
 }
 
-static int wrap(DC *d, const string &s, size_t i, int width, size_t &next, bool brk,
-    bool pre) { // the end of the line that starts at i
+// ---- Text
+//
+// Finds the end of the line that starts at i. brk: break at a width of `width` pixels. pre: "&" is a mark and
+// takes no room. next: where the next line starts. A word that is too long for a line is not cut.
+static int wrap(DC *d, const string &s, size_t i, int width, size_t &next, bool brk, bool pre) {
     size_t e = i, sp = 0;
     int w = 0;
     bool has = false;
@@ -4629,6 +5065,7 @@ static int wrap(DC *d, const string &s, size_t i, int width, size_t &next, bool 
     while (e < s.size() && s[e] != '\r' && s[e] != '\n') {
         int g = pre && s[e] == '&' ? 0 : f->glyph(s[e]).adv;
         if (brk && w + g > width && e > i) {
+            // Back to the last space; more spaces are skipped.
             if (has) {
                 next = sp + 1;
                 while (next < s.size() && s[next] == ' ') next++;
@@ -4638,6 +5075,7 @@ static int wrap(DC *d, const string &s, size_t i, int width, size_t &next, bool 
                 next = e + 1;
                 return e;
             }
+            // No space so far: take the word to its end.
             size_t q = e;
             while (q < s.size() && s[q] != ' ' && s[q] != '\r' && s[q] != '\n') q++;
             next = q + (q < s.size() && s[q] == ' ');
@@ -4658,16 +5096,22 @@ static int wrap(DC *d, const string &s, size_t i, int width, size_t &next, bool 
     return e;
 }
 
+// The average width of a letter, the unit of tab stops.
 static int aveWidth(DC *d) {
     static const string all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     return std::max(1, (textWidth(d, all) + 26) / 52);
 }
 
+// fmt, the DT_ flags: 1 center, 2 right, 4 middle, 8 bottom, 10h break lines, 20h single line, 40h tabs, 80h
+// tab width in the second byte, 100h no clipping, 200h with external leading, 400h only measure, 800h "&" is
+// a letter. Units are pixels.
 void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
     string s = s0;
+    // ul: the letter with the line under it, or -1. lh: line height. tabs: letters for each tab.
     int ul = -1;
     Font *f = fontOf(d);
     int lh = f->m.h + (fmt & 0x200 ? f->m.el : 0), tabs = (fmt & 0x80) ? (fmt >> 8) & 255 : 8;
+    // With 80h the second byte is a number, so the flags in it do not exist.
     if (fmt & 0x80) fmt &= 0xff;
     bool single = fmt & 0x20, brk = (fmt & 0x10) && !single, pre = !(fmt & 0x800);
 
@@ -4677,6 +5121,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
         int w;
     };
 
+    // Draws or measures one line: the runs between tabs, which reach to the next multiple of the tab width.
     vector<L> ls;
     auto wid = [&](const string &t, bool draw, int x, int y, u32 cr) {
         int w = 0;
@@ -4703,6 +5148,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
         flush();
         return w;
     };
+    // Cut the text into lines and take out the "&" marks; "&&" is one "&".
     size_t i = 0;
     do {
         size_t next;
@@ -4730,6 +5176,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
             next = s.size();
         }
         ls.push_back({t, ul, 0});
+        // Always go on by at least one letter.
         if (next <= i && next < s.size()) next = i + 1;
         i = next;
     } while (i < s.size());
@@ -4739,6 +5186,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
         mw = std::max(mw, l.w);
     }
     int H = ls.size() * lh;
+    // Only measure: middle and bottom move the rectangle, for a single line.
     if (fmt & 0x400) {
         if (single && (fmt & 0xc)) {
             int y = fmt & 4 ? (r.t + r.b - H) / 2 : r.b - H;
@@ -4761,6 +5209,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
         d->clip = cl ? combine(d->clip, Rgn(r), 1) : Rgn(r);
         d->clipped = true;
     }
+    // Draw, and put the line under the letter one pixel below the base line.
     for (auto &l : ls) {
         int x = fmt & 1 ? r.l + (r.w() - l.w) / 2 : fmt & 2 ? r.r - l.w : r.l;
         wid(l.t, true, x, y, d->text);
@@ -4774,6 +5223,7 @@ void drawText(DC *d, const string &s0, Rc &r, u32 fmt) {
     d->clipped = cl;
 }
 
+// Works in pixels: the rectangle goes there and back. The result is the height of the text.
 API(USER, DrawText, "wpwpw") {
     DC *d = dcOf(a[0]);
     if (!d) return 0;
@@ -4781,6 +5231,7 @@ API(USER, DrawText, "wpwpw") {
     Rc r = getRc(a[3]), q = r;
     lp2dp(d, q.l, q.t);
     lp2dp(d, q.r, q.b);
+    // y grows upward in some mapping modes.
     bool flip = q.b < q.t && r.b >= r.t;
     if (flip) std::swap(q.t, q.b);
     Rc z = q;
@@ -4797,6 +5248,8 @@ API(USER, DrawText, "wpwpw") {
     return m.h();
 }
 
+// n tab stops at `tabs`, words, counted from org. One stop alone is the width of all; without any it is 8
+// letters. Returns height and width.
 static u32 tabbed(DC *d, int x, int y, const string &s, int n, FP tabs, int org, bool draw) {
     int w = 0;
     string run;
@@ -4848,6 +5301,9 @@ API(USER, GetTabbedTextExtent, "wpwwp") {
              : 0;
 }
 
+// Arguments: DC, brush, procedure, data, length, x, y, width, height. Without a procedure data is a text,
+// which we draw in the color for gray. Otherwise the procedure draws into a DC of 1 bit, and its black pixels
+// are taken.
 API(USER, GrayString, "wwplwwwww") {
     DC *d = dcOf(a[0]);
     if (!d) return 0;
@@ -4889,6 +5345,7 @@ API(USER, GrayString, "wwplwwwww") {
     return 1;
 }
 
+// Puts back a WM_QUIT that the loop of a dialog has taken (menu.cpp), for the loop outside it.
 void requit(int code) {
     cur->u->quit = true;
     cur->u->code = code;

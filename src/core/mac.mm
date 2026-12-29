@@ -1,4 +1,28 @@
-// The Mac side: one window with the whole desktop (classic), or a Mac window for every top-level window (seamless). Also the test scripts.
+// core/mac.mm: the Mac side of One31 Core. The counterpart of app.mm.
+//
+// The core (kernel.cpp, user.cpp and the others) runs on a thread of its own and draws every window into
+// memory. This file shows those pictures, hands in keys and mouse, and has `main`. Two ways to show them:
+//
+//   classic    one Mac window with the whole desktop. The wallpaper is the picture of its view, and each
+//              top-level window of Windows is a CALayer on it: hostScene -> showScene
+//   seamless   a Mac window for every top-level window: hostWindow, hostOrder, hostGone
+//
+// From the core come the functions host...(), declared in user.h. They are called on the core's thread and
+// only queue their work for the main thread, where all of AppKit runs. In the other direction the main thread
+// puts Input records in a queue (postInput), and the core takes them out (takeInput). See Input in core.h.
+//
+// Window numbers: h is the window handle of Windows. 0 is the desktop, so wins[@0] is the classic Mac window,
+// and a W31Win with h = 0 as well.
+// Coordinates: Windows counts from the top left corner of its screen, AppKit from the bottom left corner of
+// the main screen. toMac converts; offX and offY are where the corner of the Windows screen is on the Mac.
+// One dot of Windows is one point of the Mac.
+//
+// Three ways to run:
+//   normal     through shell.mm, as the app does
+//   headless   SCRIPT=file: no windows at all, the commands of hostScript; pictures come from compose()
+//   hidden     HIDDEN=1 and SCRIPT=file: real windows outside the screen, the commands of liveScript
+// Other variables: MUTE=1, LIMIT=seconds, SHOTS=folder for pictures, SIZE=1024x768, SEAMLESS=1, VERBOSE=1.
+
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
@@ -12,17 +36,28 @@
 #include <thread>
 #include <fstream>
 #include <sstream>
+
+// From misc.cpp: vkOfChar and scanOfVk translate keys. From user.cpp: compose draws the whole Windows screen
+// into one picture, dumpTree lists all windows.
 bool headless = false;
 int vkOfChar(int ch);
 int scanOfVk(int vk);
 void compose(vector<u32> &o);
 void dumpTree(Wnd *w, int depth);
+
+// ---- Input to the core
+
+// mu guards the queue inq, poke and runTxt; cvIn wakes the core when it sleeps in waitInput.
+// poke     wake up although there is no input
+// runTxt   the program to start, for the input InRun
 static std::mutex mu;
 static std::condition_variable cvIn;
 static std::deque<Input> inq;
 static bool poke;
 static string runTxt;
 static bool mute, hidden;
+
+// Where the top left corner of the Windows screen is, in AppKit's coordinates.
 static int offX, offY;
 static NSScreen *scr;
 
@@ -40,11 +75,13 @@ bool takeInput(Input &i) {
     return true;
 }
 
+// The text that belongs to the InRun just taken.
 string takeRunText() {
     std::lock_guard<std::mutex> g(mu);
     return runTxt;
 }
 
+// Starts a program from the Mac side. s is a command line, such as NOTEPAD.EXE.
 static void runProgram(const string &s) {
     {
         std::lock_guard<std::mutex> g(mu);
@@ -53,12 +90,15 @@ static void runProgram(const string &s) {
     postInput({InRun, 0, 0, 0, 0, msNow()});
 }
 
+// Makes waitInput return, from any thread.
 void wakeInput() {
     std::lock_guard<std::mutex> g(mu);
     poke = true;
     cvIn.notify_one();
 }
 
+// Sleeps until there is input, but at most ms milliseconds. The core calls it when no program has work to do.
+// That is also the moment for the next command of a test script. When the script is over, so is the program.
 void waitInput(int ms) {
     if (headless && ms > 0) {
         if (!hostScript()) {
@@ -73,6 +113,7 @@ void waitInput(int ms) {
     poke = false;
 }
 
+// Writes a picture of w x h pixels, 0x00RRGGBB each, as a PNG file.
 void savePng(const string &f, const vector<u32> &px, int w, int h) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef x = CGBitmapContextCreate(
@@ -90,7 +131,10 @@ void savePng(const string &f, const vector<u32> &px, int w, int h) {
     CGColorSpaceRelease(cs);
 }
 
-// ---- windows
+// ---- Keys and windows
+
+// The character of Windows' code page 1252 for a Unicode character, 0 if there is none. Only 80h to 9Fh
+// differ from Unicode.
 static int cp1252(unichar u) {
     static const char16_t hi[] = u"€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ";
     if (u < 128 || (u >= 160 && u < 256)) return u;
@@ -99,6 +143,8 @@ static int cp1252(unichar u) {
     return 0;
 }
 
+// Mac key code (the index) -> virtual key of Windows, VK_... Letters are corrected in `key` for the user's
+// keyboard layout. 0: no key.
 static const u8 macVk[128] = {'A', 'S', 'D', 'F', 'H', 'G', 'Z', 'X', 'C', 'V', 0xe2, 'B', 'Q', 'W', 'E', 'R',
     'Y', 'T', '1', '2', '3', '4', '6', '5', 0xbb, '9', '7', 0xbd, '8', '0', 0xdd, 'O', 'U', 0xdb, 'I', 'P',
     13, 'L', 'J', 0xde, 'K', 0xba, 0xdc, 0xbc, 0xbf, 'N', 'M', 0xbe, 9, 0x20, 0xc0, 8, 0, 27, 0, 0, 0x10,
@@ -106,15 +152,26 @@ static const u8 macVk[128] = {'A', 'S', 'D', 'F', 'H', 'G', 'Z', 'X', 'C', 'V', 
     0, 0, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0, 0x68, 0x69, 0, 0, 0, 0x74, 0x75, 0x76, 0x72,
     0x77, 0x78, 0, 0x7a, 0, 0, 0, 0, 0, 0x79, 0, 0x7b, 0, 0, 0x2d, 0x24, 0x21, 0x2e, 0x73, 0x23, 0x71, 0x22,
     0x70, 0x25, 0x27, 0x28, 0x26, 0};
+
+// cursorNow   the pointer that Windows wants
+// wins        our Mac windows by handle; see the top of this file
+// ourKey      we are making a window the key window ourselves, so do not report that as a click by the user
 static NSCursor *cursorNow;
 static NSMutableDictionary<NSNumber *, NSWindow *> *wins;
 static bool ourKey, seamless;
-static int deskW, deskH; // the size of the classic desktop
-// for tests (script line "glide"): how often the picture changes during a drag, and the longest wait between two changes
+
+// The size of the classic desktop.
+static int deskW, deskH;
+
+// Moving a window with the mouse. The Mac moves it directly in the mouse event, without waiting for the core.
+// dragH    the window, 0: none            dragX, dragY   where the mouse holds it
+// dragged  it has been moved this way     dragL, dragT   its left and top edge now
 static u16 dragH;
 static int dragX, dragY, dragL, dragT;
-static bool dragged; // the window the mouse is moving
+static bool dragged;
 static void moveDragged(int x, int y);
+
+// For the test command "glide": the times at which the picture changed during a drag.
 static bool gliding;
 static vector<double> frames;
 
@@ -122,12 +179,15 @@ static void frameShown() {
     if (gliding) frames.push_back(CACurrentMediaTime());
 }
 
+// A rectangle of the Windows screen in AppKit's coordinates.
 static NSRect toMac(Rc r) {
     return NSMakeRect(offX + r.l, offY - r.b, r.w(), r.h());
 }
 
 @interface W31View : NSView
 @end
+
+// One of our Mac windows. px, pw: its picture and the width of it. shaped: parts are transparent (icons).
 @interface W31Win : NSWindow {
 @public
     u16 h;
@@ -146,15 +206,19 @@ static NSRect toMac(Rc r) {
     return YES;
 }
 
+// macOS would push a window back below the menu bar. Windows decides where its windows are, and those of the
+// tests are outside the screen.
 - (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)s {
     return h || hidden ? r : [super constrainFrameRect:r toScreen:s];
 }
 
+// The user clicked on the window or chose it in another way: the core makes it the active one.
 - (void)becomeKeyWindow {
     [super becomeKeyWindow];
     if (!ourKey && h) postInput({InActivate, h, 0, 0, 0, msNow()});
 }
 
+// Closing from the Mac's side. The core gets the request and decides.
 - (void)performClose:(id)s {
     if (!h) {
         postInput({InQuit, 0, 0, 0, 0, msNow()});
@@ -164,6 +228,8 @@ static NSRect toMac(Rc r) {
 }
 
 @end
+
+// The contents of every window, in both ways of showing. down: number of mouse buttons that are pressed.
 @implementation W31View {
     int down;
 }
@@ -180,6 +246,7 @@ static NSRect toMac(Rc r) {
     return YES;
 }
 
+// Tracking also while the app is not in front, because the pointer over our windows is Windows' pointer.
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     for (NSTrackingArea *t in self.trackingAreas.copy) [self removeTrackingArea:t];
@@ -196,12 +263,15 @@ static NSRect toMac(Rc r) {
     [cursorNow ?: NSCursor.arrowCursor set];
 }
 
+// Position on the classic desktop. Clamped, since a drag may leave the window.
 - (NSPoint)onDesk:(NSEvent *)e {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     return NSMakePoint(std::clamp<int>(floor(p.x), 0, deskW - 1), std::clamp<int>(floor(p.y), 0, deskH - 1));
 }
 
+// Sends a mouse event. k: InMove, InDown or InUp. b: 0 left, 1 right.
 - (void)mouse:(NSEvent *)e kind:(int)k button:(int)b {
+    // Classic: the core finds out which window is hit.
     if (!((W31Win *)self.window)->h) {
         NSPoint p = [self onDesk:e];
         if (dragH && down && k == InMove) moveDragged(p.x, p.y);
@@ -210,6 +280,8 @@ static NSRect toMac(Rc r) {
         postInput({k, 0, (int)p.x, (int)p.y, b, msNow()});
         return;
     }
+    // Seamless: the Mac knows the window. While a button is down the event goes without one (0), because then
+    // the window that holds the mouse gets it, wherever the pointer is.
     NSPoint p = hidden ? [self.window convertPointToScreen:e.locationInWindow] : NSEvent.mouseLocation;
     int x = floor(p.x - offX), y = floor(offY - p.y);
     W31Win *w = (W31Win *)self.window;
@@ -231,6 +303,8 @@ static NSRect toMac(Rc r) {
     [self mouse:e kind:InMove button:0];
 }
 
+// Control and a click is a right click, as usual on the Mac. Its "up" follows at once, because the later
+// mouseUp belongs to the left button.
 - (void)mouseDown:(NSEvent *)e {
     bool r = e.modifierFlags & NSEventModifierFlagControl;
     [self mouse:e kind:InDown button:r];
@@ -249,6 +323,8 @@ static NSRect toMac(Rc r) {
     [self mouse:e kind:InUp button:1];
 }
 
+// Windows 3.1 has no wheel; user.cpp turns it into scrolling. Small steps of a trackpad add up in `rest`
+// until they make a line, 16 points each.
 - (void)scrollWheel:(NSEvent *)e {
     static double rest;
     rest += e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / 16 : e.scrollingDeltaY;
@@ -265,8 +341,11 @@ static NSRect toMac(Rc r) {
         {InWheel, ((W31Win *)self.window)->h, (int)floor(p.x - offX), (int)floor(offY - p.y), n, msNow()});
 }
 
+// Sends a key event. The record InKey has x: scan code, y: character, a: virtual key, + 100h for down.
 - (void)key:(NSEvent *)e down:(bool)d {
     int vk = e.keyCode < 128 ? macVk[e.keyCode] : 0;
+    // Letters come from the keyboard layout and not from the place of the key, so Z is Z on a German
+    // keyboard.
     NSString *plain = e.charactersIgnoringModifiers, *s = e.characters;
     if (plain.length) {
         unichar u = [plain.uppercaseString characterAtIndex:0];
@@ -275,6 +354,8 @@ static NSRect toMac(Rc r) {
     if (!vk) return;
     bool cmd = e.modifierFlags & NSEventModifierFlagCommand;
     int ch = 0;
+    // The character that this key types. With Alt it is the one without Alt, since the Mac would give a
+    // special character. Function keys and the arrows have private characters, which are none for Windows.
     if (d) {
         if (altDown) s = plain;
         if (s.length) ch = cp1252([s characterAtIndex:0]);
@@ -284,6 +365,8 @@ static NSRect toMac(Rc r) {
     }
     int sc = scanOfVk(vk);
     u32 t = msNow();
+    // Command works as Ctrl: down and up of both keys at once, because the Mac does not report the "up" of a
+    // key while Command is held. 11h is VK_CONTROL, 29 its scan code.
     if (cmd) {
         if (!d) return;
         postInput({InKey, 0, 29, 0, 0x111, t});
@@ -295,6 +378,7 @@ static NSRect toMac(Rc r) {
     postInput({InKey, 0, sc, ch, vk | (d ? 0x100 : 0), t});
 }
 
+// The left Option key is down.
 static bool altDown;
 
 - (void)keyDown:(NSEvent *)e {
@@ -305,6 +389,7 @@ static bool altDown;
     [self key:e down:false];
 }
 
+// These Command shortcuts go to Windows as Ctrl+C and so on. Others, such as Command+Q, are for the menus.
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand) &&
         e.charactersIgnoringModifiers.length &&
@@ -315,10 +400,12 @@ static bool altDown;
     return [super performKeyEquivalent:e];
 }
 
+// Shift, Control and Option. The left Option key (58) is Alt; the right one types the special characters of
+// the Mac keyboard and is not reported.
 - (void)flagsChanged:(NSEvent *)e {
     int k = e.keyCode, vk = k < 128 ? macVk[k] : 0;
     NSEventModifierFlags f = e.modifierFlags;
-    bool d; // the left option key is Alt; the right one types the special characters of the Mac keyboard
+    bool d;
     if (vk == 0x10)
         d = f & NSEventModifierFlagShift;
     else if (vk == 0x11)
@@ -333,6 +420,8 @@ static bool altDown;
 
 @end
 
+// An image that shares its memory with px and keeps it alive. The highest byte of each pixel becomes the
+// opacity; in a shaped picture the color FF00FEh is transparent. pw: width.
 static CGImageRef image(std::shared_ptr<vector<u32>> px, int pw, bool shaped) {
     int n = px->size();
     auto *keep = new std::shared_ptr<vector<u32>>(px);
@@ -348,6 +437,10 @@ static CGImageRef image(std::shared_ptr<vector<u32>> px, int pw, bool shaped) {
     return i;
 }
 
+// ---- Seamless: a Mac window for each window
+
+// Makes or updates the Mac window for h. r: its place on the Windows screen, px: a new picture or null if
+// only the place or title changes, top: always in front of others.
 void hostWindow(u16 h, Rc r, const string &title, std::shared_ptr<vector<u32>> px, bool top, bool shaped) {
     if (headless) return;
     NSString *t = [[NSString alloc] initWithBytes:title.data()
@@ -368,6 +461,7 @@ void hostWindow(u16 h, Rc r, const string &title, std::shared_ptr<vector<u32>> p
             v.wantsLayer = YES;
             v.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
             w.contentView = v;
+            // No smoothing, and a picture that is too small for a moment is not stretched.
             v.layer.magnificationFilter = kCAFilterNearest;
             v.layer.contentsGravity = kCAGravityTopLeft;
             w.animationBehavior = NSWindowAnimationBehaviorNone;
@@ -376,6 +470,7 @@ void hostWindow(u16 h, Rc r, const string &title, std::shared_ptr<vector<u32>> p
             wins[@(h)] = w;
         }
         NSRect f = toMac(r);
+        // While the mouse moves it, its place on the Mac is newer than r.
         if (dragged && h == dragH) f.origin = w.frame.origin;
         if (!NSEqualRects(f, w.frame)) [w setFrame:f display:NO];
         if (![w.title isEqual:t]) w.title = t;
@@ -390,6 +485,7 @@ void hostWindow(u16 h, Rc r, const string &title, std::shared_ptr<vector<u32>> p
             CGImageRef i = image(px, r.w(), shaped);
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
+            // One dot is one point. On a Retina display it covers four pixels.
             w.contentView.layer.contentsScale = 1;
             w.contentView.layer.contents = (__bridge id)i;
             [CATransaction commit];
@@ -404,8 +500,16 @@ void hostWindow(u16 h, Rc r, const string &title, std::shared_ptr<vector<u32>> p
     });
 }
 
+// ---- Classic: one Mac window with the desktop
+
+// theApp    the delegate of the window
+// layers    the windows on the desktop by handle
+// scenePend showScene is queued already
+//
+// The others hold the newest scene from the core and are guarded by sceneMu: sceneW has all windows from
+// front to back, scenePx the pictures that have changed, sceneBg a new wallpaper, sceneWd and sceneHt the
+// size.
 static id theApp;
-// The classic desktop: the wallpaper is the picture of the view, every window a layer on it. Only the newest scene is shown
 static NSMutableDictionary<NSNumber *, CALayer *> *layers;
 static std::mutex sceneMu;
 static vector<SceneWin> sceneW;
@@ -414,11 +518,13 @@ static std::shared_ptr<vector<u32>> sceneBg;
 static int sceneWd, sceneHt;
 static bool scenePend;
 
+// The position of a layer for x, y counted from the top, whichever way the layer itself counts. h: height.
 static CGPoint place(CALayer *root, int x, int y, int h) {
     return root.contentsAreFlipped ? CGPointMake(x, y) : CGPointMake(x, root.bounds.size.height - y - h);
 }
 
-static void moveDragged(int x, int y) { // straight from the mouse event: no waiting for the program
+// Moves the window of the current drag, straight from the mouse event. x, y: the mouse on the desktop.
+static void moveDragged(int x, int y) {
     dragL = x - dragX;
     dragT = y - dragY;
     dragged = true;
@@ -432,6 +538,7 @@ static void moveDragged(int x, int y) { // straight from the mouse event: no wai
     frameShown();
 }
 
+// The core starts a drag of window h, or ends it with h = 0. dx, dy: the mouse within the window.
 void hostDrag(u16 h, int dx, int dy) {
     if (headless) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -442,9 +549,12 @@ void hostDrag(u16 h, int dx, int dy) {
     });
 }
 
+// kept: where the user left the window, see Place in shell.h. moving: it is on its way to or from full
+// screen.
 static Place kept;
-static bool moving; // where the user left the window, or it is on its way to or from full screen
+static bool moving;
 
+// Remembers the window for the next start. In full screen and seamless the last normal frame stays.
 static void keep(NSWindow *w) {
     if (hidden || moving) return;
     kept.seamless = seamless;
@@ -453,6 +563,8 @@ static void keep(NSWindow *w) {
     shellKeep(kept);
 }
 
+// Shows the newest scene; runs on the main thread. Scenes that came faster than they could be shown are
+// skipped, but none of their pictures is lost, because scenePx collects them.
 static void showScene() {
     vector<SceneWin> v;
     std::map<u16, std::shared_ptr<vector<u32>>> px;
@@ -467,6 +579,7 @@ static void showScene() {
         sw = sceneWd;
         sh = sceneHt;
     }
+    // The Mac window, made with the first scene.
     W31Win *w = (W31Win *)wins[@0];
     bool fresh = !w;
     if (!w) {
@@ -497,6 +610,7 @@ static void showScene() {
         w.delegate = theApp;
         wins[@0] = w;
     }
+    // All changes in one transaction and without the animations that layers have by default.
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     CALayer *root = w.contentView.layer;
@@ -510,6 +624,8 @@ static void showScene() {
         root.contents = (__bridge id)i;
         CGImageRelease(i);
     }
+    // The windows, front to back: z gets smaller. `gone` ends up with the layers that have no window any
+    // more.
     NSMutableSet *gone = [NSMutableSet setWithArray:layers.allKeys];
     int z = (int)v.size();
     for (auto &q : v) {
@@ -534,6 +650,7 @@ static void showScene() {
             CGImageRelease(i);
         }
         l.zPosition = z--;
+        // The window under the mouse is moved by moveDragged.
         if (q.h != dragH || !dragged) l.position = place(root, q.l, q.t, l.bounds.size.height);
     }
     for (NSNumber *k in gone) {
@@ -555,6 +672,7 @@ static void showScene() {
     }
 }
 
+// Takes a new scene from the core. px in v is null for a window whose picture has not changed; bg likewise.
 void hostScene(vector<SceneWin> v, std::shared_ptr<vector<u32>> bg, int w, int h) {
     if (headless) return;
     std::lock_guard<std::mutex> g(sceneMu);
@@ -569,6 +687,7 @@ void hostScene(vector<SceneWin> v, std::shared_ptr<vector<u32>> bg, int w, int h
     dispatch_async(dispatch_get_main_queue(), ^{ showScene(); });
 }
 
+// What a Mac window shows, drawn into memory. For the command "shot" of liveScript.
 static std::shared_ptr<vector<u32>> snap(W31Win *w) {
     CALayer *r = w.contentView.layer;
     int W = r.bounds.size.width, H = r.bounds.size.height;
@@ -586,6 +705,7 @@ static std::shared_ptr<vector<u32>> snap(W31Win *w) {
     return p;
 }
 
+// Window h is gone. 0: the whole classic desktop, when the core changes to seamless.
 void hostGone(u16 h) {
     if (headless) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -596,6 +716,8 @@ void hostGone(u16 h) {
     });
 }
 
+// Puts the seamless windows in the order o, front to back, and makes `act` the active one. Without our app in
+// front, only their order among each other changes.
 void hostOrder(const vector<u16> &o, u16 act) {
     if (headless) return;
     vector<u16> v = o;
@@ -620,6 +742,9 @@ void hostOrder(const vector<u16> &o, u16 act) {
     });
 }
 
+// ---- Pointer, clipboard and sound
+
+// A new pointer: 32 x 32 pixels with opacity in the highest byte, and the point that clicks.
 void hostCursor(std::shared_ptr<vector<u32>> px, int hx, int hy) {
     if (headless) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -644,6 +769,7 @@ void hostCursor(std::shared_ptr<vector<u32>> px, int hx, int hy) {
         NSImage *im = [[NSImage alloc] initWithSize:NSMakeSize(32, 32)];
         [im addRepresentation:r];
         cursorNow = [[NSCursor alloc] initWithImage:im hotSpot:NSMakePoint(hx, hy)];
+        // macOS asks for the pointer only when the mouse enters a window, so set it now if it is over one.
         if (NSApp.isActive)
             for (NSWindow *w in wins.allValues)
                 if (NSPointInRect(NSEvent.mouseLocation, w.frame)) {
@@ -658,10 +784,12 @@ void hostBeep() {
     dispatch_async(dispatch_get_main_queue(), ^{ NSBeep(); });
 }
 
+// clipSeen: the state of the Mac's clipboard that Windows knows already. The other two are not used.
 static string privClip;
 static bool privNew;
 static NSInteger clipSeen = -1;
 
+// Windows has new text in its clipboard: give it to the Mac, with LF instead of CR LF.
 void hostSetText(const string &s) {
     if (headless || hidden) return;
     string t;
@@ -677,6 +805,7 @@ void hostSetText(const string &s) {
     clipSeen = p.changeCount;
 }
 
+// Text that is new in the Mac's clipboard since the last call. False if there is none.
 bool hostText(string &s) {
     if (headless || hidden) return false;
     NSPasteboard *p = NSPasteboard.generalPasteboard;
@@ -689,6 +818,7 @@ bool hostText(string &s) {
     return true;
 }
 
+// Moves the mouse pointer. CGWarpMouseCursorPosition counts from the top left corner of the main screen.
 void hostWarp(int x, int y) {
     if (headless || hidden) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -702,6 +832,7 @@ void hostWarp(int x, int y) {
     });
 }
 
+// Plays a WAV file; an empty name stops it.
 void hostPlay(const string &f) {
     if (headless || mute) return;
     string g = f;
@@ -713,7 +844,16 @@ void hostPlay(const string &f) {
     });
 }
 
-// ---- test scripts: one command a line, the next one when the programs wait for input
+// ---- Test scripts without windows: one command a line, the next one when the programs wait for input
+//
+//   wait 500             milliseconds            text Hello      types it
+//   move, click, rclick, dblclick, down, up      with a place, see `place`
+//   key alt+f4 enter     presses keys            hold ctrl, release ctrl
+//   shot a.png           saves the screen        windows         lists all windows
+//   run NOTEPAD.EXE      starts a program        leave           asks Windows to exit
+//   quit                 ends the test           # ...           a comment
+
+// at: the next line. resume: not before this time. lastX, lastY: the mouse.
 static vector<string> script;
 static size_t at;
 static u32 resume;
@@ -724,6 +864,7 @@ static void sKey(int vk, int ch, bool d) {
     postInput({InKey, 0, scanOfVk(vk), d ? ch : 0, vk | (d ? 0x100 : 0), msNow()});
 }
 
+// The virtual key for a name: "f4" is 6Fh + 4, a single letter or digit is itself. 0 if unknown.
 static int vkName(string s) {
     static const std::map<string, int> n = {{"enter", 13}, {"esc", 27}, {"tab", 9}, {"space", 32},
         {"back", 8}, {"left", 0x25}, {"up", 0x26}, {"right", 0x27}, {"down", 0x28}, {"home", 0x24},
@@ -737,6 +878,7 @@ static int vkName(string s) {
 
 int charOfVk(int vk, bool sh);
 
+// Presses a key with its modifiers, for example "ctrl+shift+f4". Keys without a character send 0.
 static void sPress(string s) {
     vector<int> mods;
     size_t p;
@@ -759,6 +901,7 @@ static void sMouse(int k, int b = 0) {
     postInput({k, 0, lastX, lastY, b, msNow()});
 }
 
+// The visible control in w with this text, not counting the & of its shortcut.
 static Wnd *byText(Wnd *w, const string &t) {
     for (Wnd *k : w->kids)
         if (k->vis()) {
@@ -770,8 +913,9 @@ static Wnd *byText(Wnd *w, const string &t) {
     return nullptr;
 }
 
-static void place(
-    std::istringstream &s) { // "x y" on the screen, "x y in" within the active window, or 'text' of a control
+// Reads a place into lastX, lastY: "x y" on the screen, "x y in" within the active window, or the text of a
+// control in quotes, which means its middle.
+static void place(std::istringstream &s) {
     string q;
     std::getline(s, q);
     size_t a0 = q.find('"');
@@ -793,8 +937,10 @@ static void place(
     }
 }
 
+// Runs the next command if its time has come. False: the script is over.
 bool hostScript() {
     if ((s32)(msNow() - resume) < 0) return true;
+    // Wait until the core has taken the input of the last command.
     {
         std::lock_guard<std::mutex> g(mu);
         if (!inq.empty()) return true;
@@ -804,6 +950,7 @@ bool hostScript() {
     std::istringstream s(l);
     string op;
     s >> op;
+    // 60 ms after each command, unless the command says otherwise.
     resume = msNow() + 60;
     if (op.empty() || op[0] == '#') {
         resume = msNow();
@@ -864,6 +1011,7 @@ bool hostScript() {
         resume = msNow();
     } else if (op == "quit")
         return false;
+    // As if the Mac asked Windows to exit; see leave.h.
     else if (op == "leave")
         leaveState = 1;
     else
@@ -871,14 +1019,17 @@ bool hostScript() {
     return true;
 }
 
-// ---- the application
+// ---- The application
+
+// Windows has ended with code r. Called on the core's thread and does not return.
 void hostEnd(int r) {
     fflush(nullptr);
     if (headless || hidden) _exit(r);
     dispatch_async(dispatch_get_main_queue(), ^{ shellEnded(); });
     for (;;) pause();
-} // Windows has ended: does not return
+}
 
+// root: C: as a Mac path. prog: the first program.
 @interface W31App : NSObject <NSApplicationDelegate, NSWindowDelegate> {
 @public
     string root, prog;
@@ -886,6 +1037,7 @@ void hostEnd(int r) {
 @end
 @implementation W31App
 
+// An entry of the menu Programs. representedObject is the file name.
 - (void)start:(NSMenuItem *)i {
     runProgram([i.representedObject UTF8String]);
 }
@@ -903,6 +1055,7 @@ void hostEnd(int r) {
         runProgram(t.stringValue.UTF8String);
 }
 
+// Tells the core how to show its windows and how large the screen is. The core then changes over by itself.
 - (void)postMode {
     if (seamless) {
         NSRect v = NSScreen.mainScreen.visibleFrame;
@@ -911,6 +1064,7 @@ void hostEnd(int r) {
         postInput({InMode, 0, deskW, deskH, 0, msNow()});
 }
 
+// View > Seamless Windows. Full screen ends first; windowDidExitFullScreen then goes on.
 - (void)toggleSeamless:(id)s {
     seamless = !seamless;
     NSWindow *w = wins[@0];
@@ -920,7 +1074,7 @@ void hostEnd(int r) {
     }
     keep(w);
     [self postMode];
-} // full screen ends first
+}
 
 - (void)windowWillEnterFullScreen:(NSNotification *)n {
     moving = true;
@@ -957,6 +1111,7 @@ void hostEnd(int r) {
     return YES;
 }
 
+// The Mac window has a new size: the desktop of Windows gets the same.
 - (void)sized:(NSWindow *)w {
     NSSize z = w.contentView.frame.size;
     int W0 = z.width, H0 = z.height;
@@ -968,6 +1123,7 @@ void hostEnd(int r) {
     [self postMode];
 }
 
+// While the user drags the edge the desktop waits; windowDidEndLiveResize then does it once.
 - (void)windowDidResize:(NSNotification *)n {
     NSWindow *w = n.object;
     if (wins[@0] == w) keep(w);
@@ -983,6 +1139,7 @@ void hostEnd(int r) {
     return NO;
 }
 
+// Closes everything without our helper: each program gets a request to close.
 - (bool)force {
     postInput({InQuit, 0, 0, 0, 0, msNow()});
     return true;
@@ -997,6 +1154,7 @@ void hostEnd(int r) {
     return NSTerminateCancel;
 }
 
+// The menu Programs, also in the Dock. An empty name is a line between groups.
 - (NSMenu *)programs {
     NSMenu *p = [[NSMenu alloc] initWithTitle:@"Programs"];
     static const char *const list[][2] = {{"Program Manager", "PROGMAN.EXE"}, {"File Manager", "WINFILE.EXE"},
@@ -1022,6 +1180,7 @@ void hostEnd(int r) {
     return [self programs];
 }
 
+// Tests with HIDDEN use the drive of the command line as it is; the app sets Windows up first if needed.
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     if (hidden)
         [self begin];
@@ -1032,6 +1191,7 @@ void hostEnd(int r) {
         });
 }
 
+// Makes the menus, decides on the size of the desktop and starts the core on its own thread.
 - (void)begin {
     wins = [NSMutableDictionary new];
     NSMenu *bar = [NSMenu new];
@@ -1045,11 +1205,12 @@ void hostEnd(int r) {
     [vm addItemWithTitle:@"Seamless Windows" action:@selector(toggleSeamless:) keyEquivalent:@""].target =
         self;
     NSApp.mainMenu = bar;
+    // Without an earlier window: up to 1600 x 1200, with 32 points left for the title bar.
     NSRect v = NSScreen.mainScreen.visibleFrame;
     deskW = std::min<int>(1600, v.size.width);
     deskH = std::min<int>(1200, v.size.height - 32);
-    if (const char *z = getenv("SIZE"))
-        sscanf(z, "%dx%d", &deskW, &deskH);
+    if (const char *z = getenv("SIZE")) sscanf(z, "%dx%d", &deskW, &deskH);
+    // As the user left it: the whole screen, or the size of the old window without its title bar.
     else if (kept = shellPlace(); kept.full) {
         deskW = NSScreen.mainScreen.frame.size.width;
         deskH = NSScreen.mainScreen.frame.size.height;
@@ -1065,6 +1226,7 @@ void hostEnd(int r) {
     theApp = self;
     offX = v.origin.x;
     offY = NSMaxY(v);
+    // Far to the right of all screens.
     if (hidden) offX += 20000;
     if (!hidden) [NSApp activate];
     string r = root, p = prog;
@@ -1072,11 +1234,11 @@ void hostEnd(int r) {
     if (hidden) [self liveScript];
 }
 
-- (void)glide:(NSWindow *)w
-         from:(NSPoint)a
-           to:(NSPoint)b
-           ms:(int)ms { // a drag with 120 mouse events a second
+// Drags in window w from a to b within ms milliseconds, with 120 mouse events a second, and prints how often
+// the picture changed and the longest wait between two pictures.
+- (void)glide:(NSWindow *)w from:(NSPoint)a to:(NSPoint)b ms:(int)ms {
     NSPoint o = w.frame.origin;
+    // The window may move during the drag, but the positions are meant for the place where it started.
     auto ev = [w, o](NSEventType ty, double X, double Y) {
         X += o.x - w.frame.origin.x;
         Y -= o.y - w.frame.origin.y;
@@ -1109,6 +1271,7 @@ void hostEnd(int r) {
                                      ev(NSEventTypeLeftMouseUp, b.x, b.y);
                                      double gap = 0, last = t0;
                                      int late = 0;
+                                     // 1/45 of a second is 22 ms.
                                      for (double x : frames) {
                                          gap = std::max(gap, x - last);
                                          late += x - last > 1 / 45.;
@@ -1120,7 +1283,16 @@ void hostEnd(int r) {
                                  }];
 }
 
-- (void)liveScript { // the same path as real events, on windows outside the screen
+// The commands of a test with HIDDEN=1, one every 0.4 seconds. They take the same way as real events, on
+// windows outside the screen. The title may be only the start of the real one; "One31" is the classic
+// desktop.
+//
+//   click x y title, dblclick x y title          x, y within the Mac window, from its top left corner
+//   drag x y x2 y2 title, glide x y x2 y2 ms title
+//   text Hello      shot a.png title             run NOTEPAD.EXE
+//   list            all Mac windows              seamless        on or off
+//   size 800 600    of the classic window        quit
+- (void)liveScript {
     __block size_t k = 0;
     [NSTimer
         scheduledTimerWithTimeInterval:0.4
@@ -1135,6 +1307,8 @@ void hostEnd(int r) {
                                      int x = 0, y = 0;
                                      s >> op;
                                      NSWindow *w = nil;
+                                     // Sets w to the Mac window with the title in the rest of the line.
+                                     // wantTitle has no use.
                                      auto find = [&](int wantTitle) {
                                          string q;
                                          std::getline(s, q);
@@ -1193,6 +1367,8 @@ void hostEnd(int r) {
                                          string q;
                                          std::getline(s, q);
                                          q = q.substr(1);
+                                         // Any of our windows will do: keys go to the active program. kc is
+                                         // the Mac key code that types ch.
                                          for (char ch : q) {
                                              int vk = vkOfChar((u8)ch) & 255, kc = 0;
                                              for (int j = 0; j < 128; j++)
@@ -1273,9 +1449,11 @@ int main(int n, char **v) {
             while (std::getline(in, l)) script.push_back(l);
             headless = !hidden;
         }
+        // one31core [drive] [program]. A test starts no program by itself, the app starts Program Manager.
         string root = n > 1 && v[1][0] != '-' ? v[1] : "drive_c", prog = n > 2 && v[2][0] != '-' ? v[2]
                                                                          : headless || hidden    ? ""
                                                                                               : "PROGMAN.EXE";
+        // LIMIT: ends a test that hangs, with code 9.
         if (const char *l = getenv("LIMIT")) {
             int s = atoi(l);
             std::thread([s] {
@@ -1287,6 +1465,7 @@ int main(int n, char **v) {
             }).detach();
         }
         if (headless || hidden) prepareDrive(root);
+        // Headless: no AppKit at all, only the core.
         if (headless) {
             if (const char *z = getenv("SIZE")) sscanf(z, "%dx%d", &scrW, &scrH);
             int r = 0;
@@ -1305,6 +1484,7 @@ int main(int n, char **v) {
         d->root = root;
         d->prog = prog;
         a.delegate = d;
+        // Prohibited: a test must not appear in the Dock or take the focus.
         [a setActivationPolicy:hidden ? NSApplicationActivationPolicyProhibited
                                       : NSApplicationActivationPolicyRegular];
         [a run];

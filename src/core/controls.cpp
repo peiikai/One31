@@ -1,18 +1,51 @@
 // The standard controls: button, static, scroll bar, edit, list box, combo box, MDI client.
+//
+// Each control is a window class of USER. The function declared with PROC(...) is its window procedure:
+// programs reach it through the class, by CallWindowProc after subclassing, and we reach it through
+// sendMsg(). The classes themselves are registered in user.cpp. Dialogs, which create most of the controls,
+// are in menu.cpp.
+//
+// In this order: button, static, scroll bar, edit, list box, combo box, MDI (client window, DefFrameProc,
+// DefMDIChildProc). Every part has
+//   - a state struct (BtnSt, EditSt ...) kept in Wnd::st, which st<T>(w) creates on first use
+//   - helpers with a common prefix: btn, ed, lb, cb, mdi
+//   - the window procedure
+//   - API functions that belong to the control, such as SetScrollPos or DlgDirList
+//
+// Good to know before changing anything:
+//   - Messages and styles of a control are plain numbers here. Control messages start at WM_USER (0x400), so
+//     WM_USER + 1 is BM_SETCHECK for a button, EM_SETSEL for an edit and LB_ADDSTRING for a list box.
+//     Comments at the cases give the names.
+//   - sendMsg() runs the program's code. After it the window may be gone and its DC may be a different
+//     object. Hence the many W(h) checks (null once the window is destroyed), the repeated dcOf(h), and
+//     `keep`, a second reference that keeps the state alive until the procedure returns. The Wnd object
+//     itself is never freed.
+//   - Colors come from sysColor(i) with the COLOR_ numbers of Windows: 0 scroll bar, 1 desktop, 4 menu, 5
+//     window, 6 window frame, 8 window text, 13 and 14 highlight and its text, 15 button face, 16 button
+//     shadow, 17 gray text, 18 button text, 20 button highlight.
+//   - oem(id) is a picture from the display driver; the ids are the OBM_ numbers of Windows.
+//   - Sizes are fixed: a scroll bar is 17 pixels wide, a caption 18 plus a line.
+//   - w->cr and w->wr, the client area and the whole window, are in screen coordinates. Drawing in a DC from
+//     getDC(w) and the mouse positions in client messages count from the corner of the client area.
 #include "user.h"
 #include <functional>
 #include <dirent.h>
 #include <sys/stat.h>
+// From user.cpp: the caret (w = nullptr removes it) and the text on the clipboard.
 void caretFor(Wnd *w, int x, int y, int cw, int h);
 string clipText();
 void clipSetText(const string &s);
+// Declares a window procedure: a[0] window, a[1] message, a[2] wParam, a[3] lParam.
 #define PROC(N) API(USER, N, "wwwl")
 
+// Sends a notification to the parent, or to the owner of a top-level control: WM_COMMAND with the control's
+// id in wParam, the notification code in the high word of lParam and the window handle in the low word.
 static void tell(Wnd *w, int code) {
     Wnd *p = w->parent == desk && w->owner ? w->owner : w->parent;
     if (p) sendMsg(p, WM_COMMAND, w->id, (u32)(u16)code << 16 | w->h);
 }
 
+// The state of a control. Makes a new one if the window has none, or one of another type.
 template <class T> static T *st(Wnd *w) {
     T *p = dynamic_cast<T *>(w->st.get());
     if (!p) {
@@ -27,10 +60,13 @@ static u32 grayText() {
     return sysColor(17);
 }
 
+// Gray text for a button. With gray buttons the normal gray text (17) can have the color of the face (15);
+// then it is the color of the shadow (16).
 static u32 grayOnFace() {
     return sysColor(17) == sysColor(15) ? sysColor(16) : sysColor(17);
 }
 
+// A DC of the client area for the length of a block. `d` may be null, so check it before use.
 struct Draw {
     u16 h;
     DC *d;
@@ -43,6 +79,8 @@ struct Draw {
     ~Draw() { releaseDC(h); }
 };
 
+// The face of a button with its 3D edges: two lines of light and shadow when up, a single dark line at the
+// top and left when down.
 static void bevel(DC *d, Rc r, bool down) {
     u32 hi = sysColor(20), lo = sysColor(16), f = sysColor(15);
     fillRect(d, r, f);
@@ -59,6 +97,9 @@ static void bevel(DC *d, Rc r, bool down) {
     }
 }
 
+// A push button without its text. The corner pixels of the black outline stay untouched, which makes it look
+// round.
+// def: the default button of a dialog, with a second black line inside.
 void pushButton(DC *d, Rc r, bool down, bool def) {
     u32 k = sysColor(6);
     fillRect(d, {r.l + 1, r.t, r.r - 1, r.t + 1}, k);
@@ -74,12 +115,22 @@ void pushButton(DC *d, Rc r, bool down, bool def) {
 }
 
 // ---- buttons
+// check: 0 off, 1 on, 2 gray (three-state boxes only). down: drawn pressed. foc: has the focus.
+// byMouse: the focus is just arriving by a click, see WM_SETFOCUS.
+//
+// The low four bits of the style are the kind of button, called `k` below:
+//   0 push   1 default push   2 check box   3 auto check box   4 radio   5 three-state   6 auto three-state
+//   7 group box   8 user button   9 auto radio   10 push box   11 owner-draw
 struct BtnSt : State {
     int check = 0;
     bool down = false, foc = false, byMouse = false;
     u16 font = 0;
 };
 
+// Asks the program to draw an item: WM_DRAWITEM with a DRAWITEMSTRUCT of 26 bytes on the program's stack.
+//   type   4 button (list 2, combo 3, menu 1)
+//   act    what to draw: 1 everything, 2 the selection changed, 4 the focus changed
+//   state  1 selected, 2 grayed, 4 disabled, 8 checked, 16 focus
 static void drawItem(Wnd *w, int type, int id, int act, int state, u16 hdc, Rc r, u32 data) {
     Stack q(26);
     w16(q.p, type);
@@ -95,6 +146,7 @@ static void drawItem(Wnd *w, int type, int id, int act, int state, u16 hdc, Rc r
     sendMsg(p, WM_DRAWITEM, w->id, q.p);
 }
 
+// Draws the button into DC `h`. act: as in drawItem(), only passed on for owner-draw buttons.
 static void btnPaint(Wnd *w, u16 h, int act = 1) {
     BtnSt *s = st<BtnSt>(w);
     DC *d = dcOf(h);
@@ -103,12 +155,15 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
     Rc r{0, 0, w->cr.w(), w->cr.h()};
     if (s->font) selectObj(h, s->font);
     bool en = w->enabled();
+    // Owner-draw: the program does it all.
     if (k == 11) {
         drawItem(w, 4, 0, act, (s->down ? 1 : 0) | (en ? 0 : 4) | (s->foc ? 16 : 0), h, r, 0);
         return;
     }
     Font *f = fontOf(d);
     string t = w->text;
+    // Push buttons. The four corners belong to the background, so they get the parent's brush (WM_CTLCOLOR, 3
+    // is "button").
     if (k <= 1) {
         u16 b = ctlColor(w, h, 3);
         d = dcOf(h);
@@ -116,6 +171,8 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
             for (int x : {0, r.r - 1})
                 for (int y : {0, r.b - 1}) fillBrush(d, {x, y, x + 1, y + 1}, o);
         pushButton(d, r, s->down, k == 1);
+        // Measure the text first (0x420: calculate only, single line), then draw it centered (0x120: single
+        // line, no clipping). Pressed, it moves one pixel to the right and down.
         Rc q{0, 0, r.r, r.b};
         drawText(d, t, q, 0x420);
         int x = (r.r - q.w()) / 2, y = (r.b - f->m.h) / 2;
@@ -131,6 +188,7 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
     d = dcOf(h);
     if (!d) return;
     OP br = obj(b, OBrush);
+    // Group box: a frame that starts at half the height of the text, and the text in a gap of that frame.
     if (k == 7) {
         int top = f->m.h / 2;
         frame(d, {0, top, r.r, r.b}, sysColor(6));
@@ -145,10 +203,15 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
         }
         return;
     }
+    // Check boxes and radio buttons. When only the focus or the pressed state changes the background stays.
     if (br && act == 1) fillBrush(d, r, br);
     bool left = w->style & 0x20, rad = k == 4 || k == 9;
+    // OBM_CHECKBOXES is one picture with 4 x 3 boxes. Columns: off, on, off pressed, on pressed.
+    // Rows: check box, radio button, three-state box in its gray state.
     Surf *pic = oem(32759);
     int cw = pic ? pic->w / 4 : 14, ch = pic ? pic->h / 3 : 13, bx = left ? r.r - cw : 0, by = (r.b - ch) / 2;
+    // The source rectangle picks one of the boxes. The first Rc only serves the test ">= 0", which always
+    // holds.
     if (pic)
         blit(d, {bx, by, bx + cw, by + ch}, pic,
             Rc{(s->down ? 2 : 0) + (s->check ? 1 : 0),
@@ -174,6 +237,7 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
             0xcc0020);
     d->bkmode = 1;
     if (!en) d->text = sysColor(17);
+    // The text is beside the box, vertically centered. Style 0x20 (BS_LEFTTEXT) puts it left of the box.
     Rc q{0, 0, r.r, r.b};
     drawText(d, t, q, 0x420);
     int x = left ? 0 : cw + 4, y = (r.b - f->m.h) / 2;
@@ -182,6 +246,7 @@ static void btnPaint(Wnd *w, u16 h, int act = 1) {
     if (s->foc && !t.empty()) drawFocus(d, {x - 1, y - 1, x + q.w() + 1, y + f->m.h + 1});
 }
 
+// Draws the button at once, without waiting for WM_PAINT.
 static void btnDraw(Wnd *w, int act = 1) {
     if (!reallyVisible(w)) return;
     u16 h = getDC(w);
@@ -189,6 +254,7 @@ static void btnDraw(Wnd *w, int act = 1) {
     releaseDC(h);
 }
 
+// What a click does: the "auto" kinds change their own check mark, then the parent gets BN_CLICKED (0).
 static void btnClick(Wnd *w) {
     int k = w->style & 15;
     BtnSt *s = st<BtnSt>(w);
@@ -197,6 +263,8 @@ static void btnClick(Wnd *w) {
     else if (k == 6)
         sendMsg(w, WM_USER + 1, (s->check + 1) % 3);
     else if (k == 9) {
+        // Radio buttons: the group runs from the last sibling with WS_GROUP up to the next one with it. All
+        // other auto radio buttons in it are switched off.
         auto &v = w->parent->kids;
         int n = v.size(), i = std::find(v.begin(), v.end(), w) - v.begin(), a = i, b = i + 1;
         while (a > 0 && !(v[a]->style & WsGroup)) a--;
@@ -218,6 +286,8 @@ PROC(ButtonWndProc) {
     bool rad = k == 4 || k == 9;
     auto keep = w->st;
     switch (a[1]) {
+    // What the button tells the dialog manager: 0x2000 it is a button, plus 0x10 default push button, 0x20
+    // push button, 0x40 radio button. A group box answers 0x100, "static".
     case WM_GETDLGCODE:
         return k == 0 || k == 8 || k == 10 ? 0x2020
                : k == 1                    ? 0x2010
@@ -226,6 +296,7 @@ PROC(ButtonWndProc) {
                                            : 0x2000;
     case WM_ERASEBKGND: return 1;
     case WM_NCHITTEST:
+        // -1 (HTTRANSPARENT): clicks on a group box go to what lies below it.
         if (k == 7) return -1;
         break;
     case WM_PAINT: {
@@ -244,6 +315,7 @@ PROC(ButtonWndProc) {
     case WM_SETTEXT:
         w->text = gstr(a[3]);
         if (reallyVisible(w)) {
+            // Boxes also need the background redrawn, because the old text may be longer.
             if (k >= 2 && k != 11)
                 invalidate(w);
             else
@@ -252,6 +324,8 @@ PROC(ButtonWndProc) {
         return 1;
     case WM_SETFOCUS:
         s->foc = true;
+        // A radio button that gets the focus from the keyboard counts as clicked. With the mouse the click
+        // follows anyway.
         if (k == 4 && !s->byMouse) tell(w, 0);
         if (W(h)) btnDraw(w, k == 11 ? 4 : 1);
         return 0;
@@ -261,6 +335,7 @@ PROC(ButtonWndProc) {
         btnDraw(w, k == 11 ? 4 : 1);
         return 0;
     case WM_LBUTTONDBLCLK:
+        // 5 is BN_DOUBLECLICKED. Other buttons take the second click of a double click as a normal one.
         if (rad || k == 11) {
             tell(w, 5);
             return 0;
@@ -276,6 +351,7 @@ PROC(ButtonWndProc) {
         btnDraw(w, k == 11 ? 2 : 1);
         return 0;
     case WM_MOUSEMOVE:
+        // The button comes up while the pointer is outside, and only a release inside counts.
         if (capture == w) {
             bool in = Rc{0, 0, w->cr.w(), w->cr.h()}.has((s16)LO(a[3]), (s16)HI(a[3]));
             if (in != s->down) {
@@ -294,6 +370,7 @@ PROC(ButtonWndProc) {
         }
         return 0;
     case WM_KEYDOWN:
+        // Bit 30 of lParam: the key was already down, so this is an automatic repeat.
         if (a[2] == ' ' && !(a[3] & 0x40000000)) {
             s->down = true;
             capture = w;
@@ -309,23 +386,29 @@ PROC(ButtonWndProc) {
         }
         return 0;
     case WM_CHAR: return 0;
+    // BM_GETCHECK
     case WM_USER: return s->check;
+    // BM_SETCHECK. Only a three-state box can become 2, others take every value but 0 as 1.
     case WM_USER + 1:
         if (k < 2 || k == 7 || k == 8 || k > 9) return 0;
         {
             int v = k != 5 && k != 6 && a[2] ? 1 : (int)a[2];
             if (s->check != v || rad) {
                 s->check = v;
+                // Tab stops at the radio button that is on.
                 if (rad) w->style = a[2] ? w->style | WsTab : w->style & ~WsTab;
                 btnDraw(w);
             }
         }
         return 0;
+    // BM_GETSTATE
     case WM_USER + 2: return s->check | (s->down ? 4 : 0) | (s->foc ? 8 : 0);
+    // BM_SETSTATE
     case WM_USER + 3:
         s->down = a[2];
         btnDraw(w, k == 11 ? 2 : 1);
         return 0;
+    // BM_SETSTYLE. The dialog manager uses it to move the thick border of the default button.
     case WM_USER + 4:
         w->style = (w->style & ~0xff) | (a[2] & 0xff);
         if (LO(a[3])) btnDraw(w);
@@ -335,6 +418,10 @@ PROC(ButtonWndProc) {
 }
 
 // ---- static text
+// icon: the picture of an SS_ICON control (kind 3).
+//
+// The kinds, again in the low four bits of the style: 0 left, 1 centered, 2 right, 3 icon, 4 to 6 filled
+// rectangles, 7 to 9 frames, 11 one simple line, 12 left without line breaks.
 struct StaticSt : State {
     u16 font = 0, icon = 0;
 };
@@ -346,6 +433,8 @@ PROC(StaticWndProc) {
     int k = w->style & 15;
     switch (a[1]) {
     case WM_CREATE:
+        // The text of an icon control is the name of the icon: "#12" is number 12. It is searched in the
+        // program first and then among the system's icons. The control takes the size of the icon.
         if (k == 3 && w->text.size() > 0) {
             RName n = w->text[0] == '#' ? rid(atoi(w->text.c_str() + 1)) : RName{true, 0, upper(w->text)};
             s->icon = loadIcon(modOf(w->inst), n, false);
@@ -353,6 +442,7 @@ PROC(StaticWndProc) {
             setPos(w, 0, {w->wr.l, w->wr.t, w->wr.l + 32, w->wr.t + 32}, 0x1c);
         }
         return 0;
+    // Clicks go through to the window below.
     case WM_NCHITTEST: return -1;
     case WM_GETDLGCODE: return 0x100;
     case WM_ERASEBKGND: return 1;
@@ -362,17 +452,20 @@ PROC(StaticWndProc) {
         return 0;
     case WM_GETFONT: return s->font;
     case WM_ENABLE: invalidate(w); return 0;
+    // A handle instead of a pointer has no high word: treated as empty text.
     case WM_SETTEXT:
         if (k == 3) return 0;
         w->text = HI(a[3]) ? gstr(a[3]) : "";
         invalidate(w);
         return 1;
+    // STM_SETICON: returns the icon before.
     case WM_USER: {
         u16 o = s->icon;
         s->icon = a[2];
         invalidate(w);
         return o;
     }
+    // STM_GETICON
     case WM_USER + 1: return s->icon;
     case WM_PAINT: {
         Rc r;
@@ -386,6 +479,8 @@ PROC(StaticWndProc) {
             OP o = obj(b, OBrush);
             if ((k < 4 || k > 9) && k != 10)
                 if (o) fillBrush(d, r, o);
+            // Rectangles and frames: window frame, desktop and window color ("black", "gray" and "white" in
+            // the names of the styles).
             static const int col[] = {6, 1, 5};
             if (k == 3) {
                 if (s->icon) drawIcon(d, 0, 0, s->icon);
@@ -397,6 +492,8 @@ PROC(StaticWndProc) {
             } else {
                 d->bkmode = o ? 1 : 2;
                 if (!w->enabled()) d->text = sysColor(17);
+                // Flags of DrawText: 0x10 break lines, 0x20 single line, 0x40 expand tabs, 1 center, 2 right,
+                // 0x800 no "&".
                 u32 f = k == 1 ? 0x51 : k == 2 ? 0x52 : k == 0xb ? 0x20 : k == 0xc ? 0x40 : 0x50;
                 if (w->style & 0x80) f |= 0x800;
                 Rc q = r;
@@ -411,6 +508,16 @@ PROC(StaticWndProc) {
 }
 
 // ---- scroll bars
+//
+// The bars at the edge of a window and the scroll bar control share this code. `bar` is 0 for the horizontal
+// bar of a window, 1 for its vertical one, 2 for a control, whose values are in sb[0]. Scr holds the range,
+// the position, and `track`: where the thumb is while the mouse drags it (pixels from the start of its way),
+// otherwise -1.
+//
+// Arrows and thumb are 17 pixels long and overlap their neighbor by one, so that they share the black line.
+// The way of the thumb is therefore the length of the bar less 49 (2 * 16 + 16 + 1).
+
+// Where the thumb begins, in the coordinates of `r`, the rectangle of the bar.
 static int thumbPos(Rc r, bool v, Scr &s) {
     int len = (v ? r.h() : r.w()) - 2 * 16 - 16 - 1, b = (v ? r.t : r.l) + 16;
     if (s.track >= 0) return b + std::clamp(s.track, 0, std::max(0, len));
@@ -418,15 +525,17 @@ static int thumbPos(Rc r, bool v, Scr &s) {
     return b + (int)((s64)len * (s.pos - s.min) / (s.max - s.min));
 }
 
-void drawScroll(DC *d, Rc r, bool v, Scr &s, bool en, int press,
-    bool
-        ctl) { // press: 1 first arrow, 2 last arrow; ctl: a scroll bar control, whose arrows stay black without a range
+// Draws a whole bar. v: vertical, en: enabled, press: 1 first arrow is down, 2 last arrow.
+// ctl: a scroll bar control. Its arrows stay black without a range, those of a window turn gray.
+void drawScroll(DC *d, Rc r, bool v, Scr &s, bool en, int press, bool ctl) {
     if (r.empty()) return;
+    // e0: the arrows are enabled. en: there is a range as well, and so a thumb.
     bool e0 = en;
     en = en && s.max > s.min;
     if (!ctl) e0 = en;
     frame(d, r, sysColor(6));
     int L = v ? r.h() : r.w();
+    // In a very short bar the arrows shrink and the thumb disappears.
     int bw = std::min(17, (L + 1) / 2);
     auto arrow = [&](Rc q, int id) {
         Surf *p = oem(id);
@@ -435,6 +544,8 @@ void drawScroll(DC *d, Rc r, bool v, Scr &s, bool en, int press,
     bool e1 = e0 && !s.off1, e2 = e0 && !s.off2;
     Rc a = v ? Rc{r.l, r.t, r.r, r.t + bw} : Rc{r.l, r.t, r.l + bw, r.b},
        b = v ? Rc{r.l, r.b - bw, r.r, r.b} : Rc{r.r - bw, r.t, r.r, r.b};
+    // OBM_ arrows. For each direction there is a normal picture (3275x), a pressed (3274x) and a gray one
+    // (3273x).
     arrow(a, v ? (!e1 ? 32737 : press == 1 ? 32743 : 32753) : (!e1 ? 32734 : press == 1 ? 32740 : 32750));
     arrow(b, v ? (!e2 ? 32736 : press == 2 ? 32742 : 32752) : (!e2 ? 32735 : press == 2 ? 32741 : 32751));
     Rc t = v ? Rc{r.l + 1, a.b, r.r - 1, b.t} : Rc{a.r, r.t + 1, b.l, r.b - 1};
@@ -442,12 +553,14 @@ void drawScroll(DC *d, Rc r, bool v, Scr &s, bool en, int press,
     if (en && (v ? t.h() : t.w()) >= 17) {
         int p = thumbPos(r, v, s);
         Rc q = v ? Rc{r.l, p, r.r, p + 17} : Rc{p, r.t, p + 17, r.b};
+        // The thumb may cover the lines of the arrows beside it, but nothing more.
         q = isect(q, v ? Rc{r.l, a.b - 1, r.r, b.t + 1} : Rc{a.r - 1, r.t, b.l + 1, r.b});
         frame(d, q, sysColor(6));
         bevel(d, {q.l + 1, q.t + 1, q.r - 1, q.b - 1}, false);
     }
 }
 
+// Draws one bar of the window at once. press: as in drawScroll().
 static void paintBar(Wnd *w, int bar, int press) {
     if (!reallyVisible(w) || w->iconic()) return;
     if (bar == 2) {
@@ -458,6 +571,7 @@ static void paintBar(Wnd *w, int bar, int press) {
     }
     Rc r = scrollRect(w, bar);
     if (r.empty()) return;
+    // Kind 2 is a DC of the whole window, so the bar moves from screen to window coordinates.
     u16 h = getDC(w, 2);
     if (DC *d = dcOf(h)) {
         r = r.off(-w->wr.l, -w->wr.t);
@@ -467,9 +581,12 @@ static void paintBar(Wnd *w, int bar, int press) {
     releaseDC(h);
 }
 
+// SetScrollRange (range = true: mn, mx) and SetScrollPos (range = false: pos).
 void setScroll(Wnd *w, int bar, int mn, int mx, int pos, bool redraw, bool range) {
     Scr &s = w->sb[bar == 2 ? 0 : bar];
     if (range) {
+        // A range of nothing hides the bar of a window, any other range shows it again. The change of the
+        // client area draws the bar as well.
         bool hide = mn == mx && bar != 2;
         s.min = mn;
         s.max = mx;
@@ -489,9 +606,13 @@ void setScroll(Wnd *w, int bar, int mn, int mx, int pos, bool redraw, bool range
         }
     } else
         s.pos = std::clamp(pos, std::min(s.min, s.max), std::max(s.min, s.max));
+    // While the user holds the thumb it stays where the mouse has it.
     if (redraw && s.track < 0) paintBar(w, bar, 0);
 }
 
+// Runs from a click on a bar until the button is released. x, y: the click on the screen. Sends WM_HSCROLL or
+// WM_VSCROLL to the window, or to the parent of a control. The codes: 0, 1 a line, 2, 3 a page back or
+// forward, 4 thumb released, 5 thumb moving, 8 end.
 void trackScroll(Wnd *w, int bar, int x, int y) {
     bool ctl = bar == 2, v = ctl ? w->style & 1 : bar == 1;
     Rc r = ctl ? w->cr : scrollRect(w, bar);
@@ -500,9 +621,12 @@ void trackScroll(Wnd *w, int bar, int x, int y) {
     u16 h = w->h;
     Wnd *to = ctl ? w->parent : w;
     u16 ht = to->h, msg = v ? WM_VSCROLL : WM_HSCROLL;
+    // lParam: the position in the low word, the handle of a scroll bar control in the high word.
     auto send = [&](int code, int pos) {
         sendH(ht, msg, code, (u32)(ctl ? h : 0) << 16 | (u16)pos);
     };
+    // The part under a point: 0 outside, 1 and 2 the arrows, 3 and 4 the areas before and behind the thumb, 5
+    // the thumb.
     auto part = [&](int px, int py) {
         if (!r.has(px, py)) return 0;
         int p = v ? py - r.t : px - r.l, L = v ? r.h() : r.w();
@@ -516,13 +640,17 @@ void trackScroll(Wnd *w, int bar, int x, int y) {
     Wnd *oc = capture;
     capture = w;
     Msg m;
+    // Dragging the thumb. t0: where it was, p0: where the mouse was, pos: the position before.
     if (k == 5) {
         int t0 = thumbPos(r, v, s) - (v ? r.t : r.l) - 16, p0 = v ? y : x, len = (v ? r.h() : r.w()) - 49,
             pos = s.pos;
         s.track = t0;
         while (waitHw(m)) {
+            // 0xfffe: our own message, the Mac window lost the keyboard. Every loop with waitHw() has to end
+            // then.
             if (m.msg == 0xfffe || m.msg == WM_LBUTTONUP) break;
             if (m.msg != WM_MOUSEMOVE) continue;
+            // More than 100 pixels beside the bar, the thumb jumps back to where it began.
             bool far = v ? m.x < r.l - 100 || m.x > r.r + 100 : m.y < r.t - 100 || m.y > r.b + 100;
             int t = far ? t0 : std::clamp(t0 + (v ? m.y : m.x) - p0, 0, std::max(0, len));
             if (t == s.track) continue;
@@ -532,6 +660,7 @@ void trackScroll(Wnd *w, int bar, int x, int y) {
             send(5, np);
             if (!W(h)) return;
         }
+        // Report the final position. The program itself has to call SetScrollPos, or the thumb jumps back.
         int np = s.min + (len > 0 ? (int)(((s64)s.track * (s.max - s.min) + len / 2) / len) : 0);
         bool moved = s.track != t0;
         s.track = -1;
@@ -544,6 +673,8 @@ void trackScroll(Wnd *w, int bar, int x, int y) {
         if (W(h)) paintBar(w, bar, 0);
         return;
     }
+    // An arrow or a page area: once now, again after 350 ms and then every 60 ms while the button is down and
+    // the pointer is still on the same part.
     int code = k == 1 ? 0 : k == 2 ? 1 : k == 3 ? 2 : 3;
     bool in = true;
     paintBar(w, bar, k <= 2 ? k : 0);
@@ -571,6 +702,8 @@ void trackScroll(Wnd *w, int bar, int x, int y) {
     if (W(h)) paintBar(w, bar, 0);
 }
 
+// The scroll bar control. Styles: 1 vertical, 2 and 4 keep the standard width at one edge of the given
+// rectangle (2 top or left, 4 bottom or right), 8 a size box.
 PROC(ScrollWndProc) {
     Wnd *w = W(a[0]);
     if (!w) return 0;
@@ -599,6 +732,7 @@ PROC(ScrollWndProc) {
         return 0;
     }
     case WM_ERASEBKGND: return 1;
+    // 1: the control wants the arrow keys.
     case WM_GETDLGCODE: return 1;
     case WM_ENABLE: invalidate(w); return 0;
     case WM_PAINT: {
@@ -615,6 +749,8 @@ PROC(ScrollWndProc) {
     }
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN: {
+        // The size box draws nothing but the button face. A click goes to the top-level window as a system
+        // command.
         if (w->style & 8) {
             Wnd *t = topOf(w);
             sendMsg(t, WM_SYSCOMMAND, 0xf008 + 9, (u32)(u16)mouseY << 16 | (u16)mouseX);
@@ -624,6 +760,7 @@ PROC(ScrollWndProc) {
         trackScroll(w, 2, w->cr.l + (s16)LO(a[3]), w->cr.t + (s16)HI(a[3]));
         return 0;
     }
+    // Page Up, Page Down, End, Home and the arrow keys become scroll codes, 7 is the end and 6 the start.
     case WM_KEYDOWN: {
         int c0 = -1;
         switch (a[2]) {
@@ -647,6 +784,8 @@ PROC(ScrollWndProc) {
     return defWindow(w, a[1], a[2], a[3]);
 }
 
+// The functions of the bars. A bar number of 2 (SB_CTL) means a control and uses the first Scr; ShowScrollBar
+// and EnableScrollBar also take 3, both bars.
 API(USER, SetScrollPos, "wwww") {
     Wnd *w = W(a[0]);
     if (!w || a[1] > 2) return 0;
@@ -693,6 +832,7 @@ API(USER, ShowScrollBar, "www") {
 API(USER, EnableScrollBar, "www") {
     Wnd *w = W(a[0]);
     if (!w) return 0;
+    // a[2]: bit 0 disables the left or upper arrow, bit 1 the right or lower one.
     for (int b = 0; b < 2; b++)
         if (a[1] == 3 || (int)a[1] == b || (a[1] == 2 && !b)) {
             w->sb[b].off1 = a[2] & 1;
@@ -703,11 +843,33 @@ API(USER, EnableScrollBar, "www") {
 }
 
 // ---- edit
+//
+// Edit controls, with one line or many (style 4, ES_MULTILINE). The whole text is one string; `ln` is the
+// result of breaking it into lines and is made again by layoutEd() after every change of the text, the font
+// or the size. Positions are byte offsets into that string. All drawing goes line by line.
+//
+// Styles used below: 1 centered, 2 right, 4 multi-line, 8 upper case, 0x10 lower case, 0x20 password,
+// 0x80 scroll sideways (no line breaks), 0x100 show the selection without the focus, 0x800 read-only.
+// Notifications: 0x100 and 0x200 focus gained and lost, 0x300 changed (after drawing), 0x400 update (before
+// drawing), 0x501 text limit reached, 0x602 scrolled.
+
+// One line on the screen: its first byte and its length without the line end. hard: it ends with a line break
+// of the text, not because of the width.
 struct Line {
     int at, len;
     bool hard;
 };
 
+// t             the text, with CR LF at the line ends
+// undoT/A/N     how to undo: replace undoN bytes at undoA by undoT
+// s, e          the selection, from where it began to where the caret is; e can be smaller than s
+// mod           changed since the program last cleared the mark (EM_GETMODIFY)
+// mem           local memory handle of the text, for programs that use EM_GETHANDLE
+// top, xo       the first visible line; how many pixels the text is scrolled to the left
+// pass          the character shown instead of the text, 0 for none
+// fr, ownRc     the rectangle for the text if the program has set one (EM_SETRECT)
+// tabs          distance of the tab stops in quarters of the average character width
+// wantX         column in pixels that Up and Down try to keep, -1 for none
 struct EditSt : State {
     string t, undoT;
     int undoA = 0, undoN = 0;
@@ -730,10 +892,12 @@ static bool multi(Wnd *w) {
     return w->style & 4;
 }
 
+// Lines break at the width unless the control can scroll sideways.
 static bool wraps(Wnd *w) {
     return multi(w) && !(w->style & (WsH | 0x80));
 }
 
+// The rectangle for the text, in client coordinates. A border adds a small margin that depends on the font.
 static Rc editRc(Wnd *w, EditSt *s, Font *f) {
     if (s->ownRc) return s->fr;
     int W0 = w->cr.w(), H0 = w->cr.h(), m = w->style & WsBorder ? std::max(1, f->m.avg / 2) : 0;
@@ -745,6 +909,7 @@ static Rc editRc(Wnd *w, EditSt *s, Font *f) {
     return {m, y, W0 - m, H0};
 }
 
+// Width in pixels of n bytes from `at`, which must be the start of a line for the tabs to be right.
 static int edW(Wnd *w, EditSt *s, Font *f, int at, int n) {
     int x = 0;
     for (int i = at; i < at + n; i++) {
@@ -758,6 +923,7 @@ static int edW(Wnd *w, EditSt *s, Font *f, int at, int n) {
     return x;
 }
 
+// Breaks the text into lines, see Line.
 static void layoutEd(Wnd *w, EditSt *s) {
     Draw q(w);
     if (!q.d) return;
@@ -772,6 +938,8 @@ static void layoutEd(Wnd *w, EditSt *s) {
     }
     bool wr = wraps(w);
     int i = 0;
+    // One turn is one line. b: its start, x: width so far, sp: the last space or tab, where the line may
+    // break.
     for (;;) {
         int b = i, x = 0, sp = -1;
         bool hard = false;
@@ -783,6 +951,8 @@ static void layoutEd(Wnd *w, EditSt *s) {
                 nx = (x / tw + 1) * tw;
             } else
                 nx = x + f->glyph(k).adv;
+            // Too wide: go back to the last space, or cut the word if it is alone on the line. A space itself
+            // may stick out, so that no line begins with it.
             if (wr && nx > r.w() && i > b && k != ' ') {
                 if (sp >= 0) i = sp + 1;
                 break;
@@ -794,17 +964,20 @@ static void layoutEd(Wnd *w, EditSt *s) {
         int e = i;
         if (i < n && (s->t[i] == '\r' || s->t[i] == '\n')) {
             hard = true;
+            // Any number of CR and then an optional LF make one line end.
             while (i < n && s->t[i] == '\r') i++;
             if (i < n && s->t[i] == '\n') i++;
         }
         s->ln.push_back({b, e - b, hard});
         if (i >= n) {
+            // Text that ends with a line break has an empty line after it, for the caret.
             if (hard) s->ln.push_back({n, 0, false});
             break;
         }
     }
 }
 
+// The index of the line that contains position `at`.
 static int lineOf(EditSt *s, int at) {
     int i = 0, n = s->ln.size();
     int lo = 0, hi = n - 1;
@@ -819,6 +992,7 @@ static int lineOf(EditSt *s, int at) {
     return i;
 }
 
+// Brings the range and position of the scroll bars up to date and draws only bars that changed.
 static void edScrollbars(Wnd *w, EditSt *s, Font *f, Rc r) {
     if (!multi(w)) return;
     int vis = std::max(1, r.h() / f->m.h);
@@ -835,6 +1009,8 @@ static void edScrollbars(Wnd *w, EditSt *s, Font *f, Rc r) {
     }
     if (w->style & WsH) {
         Scr &b = w->sb[0];
+        // The widest line, estimated from the number of characters. For very long texts a fixed value will
+        // do.
         int mx = 0;
         if (s->ln.size() < 3000)
             for (auto &l : s->ln) mx = std::max(mx, l.len * f->m.avg);
@@ -851,6 +1027,7 @@ static void edScrollbars(Wnd *w, EditSt *s, Font *f, Rc r) {
     }
 }
 
+// Where a line starts, in client coordinates. Only multi-line controls can be centered or right-aligned.
 static int lineX(Wnd *w, EditSt *s, Font *f, Rc r, const Line &l) {
     int al = w->style & 3;
     if (al && multi(w)) {
@@ -860,10 +1037,13 @@ static int lineX(Wnd *w, EditSt *s, Font *f, Rc r, const Line &l) {
     return r.l - s->xo;
 }
 
+// Draws the lines `from` to `to`, by default everything including the margins. No erasing before, therefore
+// no flicker: each line first fills its own background.
 static void edPaint(Wnd *w, EditSt *s, u16 h, int from = 0, int to = 1 << 30) {
     DC *d = dcOf(h);
     if (!d) return;
     if (s->font) selectObj(h, s->font);
+    // The program may set the colors (WM_CTLCOLOR, 1 is "edit"). Its code runs here, so get the DC again.
     u16 b = ctlColor(w, h, 1);
     d = dcOf(h);
     if (!d) return;
@@ -881,6 +1061,7 @@ static void edPaint(Wnd *w, EditSt *s, u16 h, int from = 0, int to = 1 << 30) {
         fillBrush(d, {0, r.t, r.l, all.b}, br);
         fillBrush(d, {r.r, r.t, all.r, all.b}, br);
     }
+    // Below: characters must not be drawn over the margins.
     Rgn clip(isect(Rc{r.l, r.t, r.r, r.b}, all));
     for (int i = s->top; y < r.b; i++, y += lh) {
         if (i >= (int)s->ln.size()) {
@@ -893,12 +1074,14 @@ static void edPaint(Wnd *w, EditSt *s, u16 h, int from = 0, int to = 1 << 30) {
         if (br) fillBrush(d, {r.l, y, r.r, y + lh}, br);
         Line &l = s->ln[i];
         int x = lineX(w, s, f, r, l), x0 = x;
+        // Draws the bytes p to q of the line, highlighted or not, and moves x behind them.
         auto run = [&](int p, int q, bool hi) {
             if (q <= p) return;
             int xe = x0 + edW(w, s, f, l.at, q - l.at);
             if (hi) fillRect(d, {x, y, xe, y + lh}, sysColor(13));
             string t;
             int px = x;
+            // Text up to the next tab is drawn in one go, because tabs only move the place.
             auto flush = [&] {
                 if (!t.empty()) {
                     if (px < r.r) textAt(d, px, y, t, hi ? sysColor(14) : tc);
@@ -916,6 +1099,7 @@ static void edPaint(Wnd *w, EditSt *s, u16 h, int from = 0, int to = 1 << 30) {
             flush();
             x = xe;
         };
+        // A line with a part of the selection is drawn in three pieces.
         int le = l.at + l.len;
         if (sel && e > l.at && a < le) {
             int p = std::max(a, l.at), q = std::min(e, le);
@@ -929,6 +1113,7 @@ static void edPaint(Wnd *w, EditSt *s, u16 h, int from = 0, int to = 1 << 30) {
     (void)bc;
 }
 
+// Draws lines at once, with the caret taken away meanwhile.
 static void edRedraw(Wnd *w, EditSt *s, int from = 0, int to = 1 << 30) {
     if (!reallyVisible(w) || !s->redraw) return;
     if (s->foc) showCaret(false);
@@ -938,6 +1123,7 @@ static void edRedraw(Wnd *w, EditSt *s, int from = 0, int to = 1 << 30) {
     if (s->foc) showCaret(true);
 }
 
+// Puts the caret where s->e is. scroll: also move the text so that the caret becomes visible.
 static void edCaret(Wnd *w, EditSt *s, bool scroll) {
     Draw q(w);
     if (!q.d || s->ln.empty()) return;
@@ -959,6 +1145,8 @@ static void edCaret(Wnd *w, EditSt *s, bool scroll) {
                 ch = true;
             }
         }
+        // Sideways the text moves by a third of the width at a time, so that typing does not scroll at every
+        // letter.
         if (!wraps(w) && (!multi(w) || (w->style & 0x80) || (w->style & WsH))) {
             int X = cx - s->xo;
             if (X < 0) {
@@ -968,6 +1156,7 @@ static void edCaret(Wnd *w, EditSt *s, bool scroll) {
                 s->xo = cx - r.w() + r.w() / 3;
                 ch = true;
             }
+            // A single line that fits completely always starts at the left.
             if (!multi(w)) {
                 int tw = edW(w, s, f, 0, s->t.size());
                 if (tw < r.w() && s->xo) {
@@ -981,14 +1170,19 @@ static void edCaret(Wnd *w, EditSt *s, bool scroll) {
     if (ch) edRedraw(w, s);
     if (s->foc) {
         int x = lineX(w, s, f, r, l) + cx, y = r.t + (i - s->top) * f->m.h;
+        // Outside the text area: keep the caret, but where nobody sees it.
         if (y < r.t || y + 2 > r.b || x < r.l - 1 || x > r.r) y = -1000;
         caretFor(w, x, y, 1, f->m.h);
     }
 }
 
+// Replaces the selection by `n`. This is the only way the text changes, except for WM_SETTEXT and
+// EM_SETHANDLE.
+// undo: remember how to take it back. notify: tell the parent.
 static void edReplace(Wnd *w, EditSt *s, const string &n, bool undo, bool notify) {
     int a = std::min(s->s, s->e), e = std::max(s->s, s->e);
     string x = n;
+    // A single line takes the text up to the first line break.
     if (!multi(w)) {
         size_t k = x.find_first_of("\r\n");
         if (k != string::npos) x = x.substr(0, k);
@@ -1001,6 +1195,7 @@ static void edReplace(Wnd *w, EditSt *s, const string &n, bool undo, bool notify
         }();
     else if (w->style & 16)
         for (char &z : x) z = tolower((u8)z);
+    // Too long: insert as much as fits. If nothing fits, beep and send EN_MAXTEXT.
     if ((int)(s->t.size() - (e - a) + x.size()) > s->limit) {
         int room = s->limit - ((int)s->t.size() - (e - a));
         if (room <= 0 && !x.empty()) {
@@ -1011,6 +1206,7 @@ static void edReplace(Wnd *w, EditSt *s, const string &n, bool undo, bool notify
         } else
             x = x.substr(0, std::max(0, room));
     }
+    // Letters typed one after the other are undone together.
     if (undo) {
         if (x.size() == 1 && a == e && s->canUndo && s->undoT.empty() && s->undoA + s->undoN == a)
             s->undoN++;
@@ -1021,6 +1217,7 @@ static void edReplace(Wnd *w, EditSt *s, const string &n, bool undo, bool notify
         }
         s->canUndo = true;
     }
+    // The first line that may look different.
     int l0 = s->ln.empty() ? 0 : lineOf(s, a);
     size_t oldN = s->ln.size();
     int oldEnd = s->ln.empty() ? 0 : s->ln[l0].at;
@@ -1030,18 +1227,23 @@ static void edReplace(Wnd *w, EditSt *s, const string &n, bool undo, bool notify
     s->wantX = -1;
     layoutEd(w, s);
     (void)oldEnd;
+    // EN_UPDATE comes before drawing and EN_CHANGE after it. The program may destroy the control in between.
     if (notify) tell(w, 0x400);
     if (W(w->h) != w) return;
+    // If the number of lines is the same and nothing wraps, only this one line has changed. With wrapping, a
+    // change can also move a word to the line before.
     bool one = oldN == s->ln.size() && !wraps(w) && x.find('\n') == string::npos;
     edRedraw(w, s, std::max(0, l0 - (wraps(w) ? 1 : 0)), one ? l0 : 1 << 30);
     edCaret(w, s, true);
     if (notify) tell(w, 0x300);
 }
 
+// Sets the selection, a to e with the caret at e, and draws only the lines it affects.
 static void edSelect(Wnd *w, EditSt *s, int a, int e, bool scroll = true) {
     int n = s->t.size();
     a = std::clamp(a, 0, n);
     e = std::clamp(e, 0, n);
+    // Never between CR and LF.
     if (multi(w))
         for (int *p : {&a, &e})
             if (*p > 0 && *p < n && s->t[*p] == '\n' && s->t[*p - 1] == '\r') --*p;
@@ -1053,6 +1255,7 @@ static void edSelect(Wnd *w, EditSt *s, int a, int e, bool scroll = true) {
     edCaret(w, s, scroll);
 }
 
+// The text position under a point in client coordinates: the nearest gap between two characters.
 static int edHit(Wnd *w, EditSt *s, int x, int y) {
     Draw q(w);
     if (!q.d || s->ln.empty()) return 0;
@@ -1065,6 +1268,8 @@ static int edHit(Wnd *w, EditSt *s, int x, int y) {
     int X = lineX(w, s, f, r, l), px = 0;
     for (int k = 0; k < l.len; k++) {
         int nx = edW(w, s, f, l.at, k + 1);
+        // Long lines: add up the widths of single characters. A tab then counts as a character like any
+        // other.
         if (l.len > 300) {
             nx = px + f->glyph(s->t[l.at + k]).adv;
         }
@@ -1074,6 +1279,7 @@ static int edHit(Wnd *w, EditSt *s, int x, int y) {
     return l.at + l.len;
 }
 
+// The start of the previous (dir < 0) or next word.
 static int edWord(EditSt *s, int p, int dir) {
     int n = s->t.size();
     auto sp = [&](int i) {
@@ -1089,6 +1295,7 @@ static int edWord(EditSt *s, int p, int dir) {
     return p;
 }
 
+// Undo. The text it removes becomes the new undo text, so a second undo brings it back.
 static void edUndo(Wnd *w, EditSt *s) {
     if (!s->canUndo) return;
     string cur0 = s->t.substr(s->undoA, s->undoN), back = s->undoT;
@@ -1103,10 +1310,12 @@ static void edUndo(Wnd *w, EditSt *s) {
     edSelect(w, s, at, at + back.size());
 }
 
+// Moves the caret; ext (Shift) leaves the other end of the selection where it is.
 static void edMove(Wnd *w, EditSt *s, int to, bool ext) {
     edSelect(w, s, ext ? s->s : to, to);
 }
 
+// Scrolls to line `top` and `xo` pixels and sends EN_VSCROLL if that changes anything.
 static void edScrollTo(Wnd *w, EditSt *s, int top, int xo) {
     Draw q(w);
     if (!q.d) return;
@@ -1132,6 +1341,7 @@ PROC(EditWndProc) {
     auto keep = w->st;
     u16 m = a[1];
     u32 wp = a[2], lp = a[3];
+    // ro: read-only. sel(): the selected text.
     bool ro = w->style & 0x800;
     auto sel = [&] {
         int x = std::min(s->s, s->e), y = std::max(s->s, s->e);
@@ -1139,6 +1349,7 @@ PROC(EditWndProc) {
     };
     switch (m) {
     case WM_NCCREATE:
+        // From here on the text is in s->t. The text of the window stays empty.
         if (w->style & 0x20) s->pass = '*';
         s->t = w->text;
         w->text.clear();
@@ -1151,6 +1362,8 @@ PROC(EditWndProc) {
         }
         return 0;
     case WM_ERASEBKGND: return 1;
+    // DLGC_: 1 wants arrow keys, 8 its text can be selected, 0x80 wants characters; with several lines also
+    // 4, all keys.
     case WM_GETDLGCODE: return 0x89 | (multi(w) ? 4 : 0);
     case WM_ENABLE: edRedraw(w, s); return 0;
     case WM_SETREDRAW: s->redraw = wp; return 0;
@@ -1181,6 +1394,7 @@ PROC(EditWndProc) {
         layoutEd(w, s);
         edRedraw(w, s);
         edCaret(w, s, false);
+        // The parent hears about a new text in any case.
         if (!multi(w) || true) {
             tell(w, 0x400);
             if (W(a[0])) tell(w, 0x300);
@@ -1211,6 +1425,7 @@ PROC(EditWndProc) {
         {
             int p = edHit(w, s, (s16)LO(lp), (s16)HI(lp));
             s->wantX = -1;
+            // wParam bit 2: Shift is down.
             edSelect(w, s, wp & 4 ? s->s : p, p);
             capture = w;
             s->drag = true;
@@ -1228,6 +1443,7 @@ PROC(EditWndProc) {
             if (capture == w) capture = nullptr;
         }
         return 0;
+    // Select the word and the spaces behind it.
     case WM_LBUTTONDBLCLK: {
         int p = edHit(w, s, (s16)LO(lp), (s16)HI(lp)), x = p, n = s->t.size();
         while (x > 0 && !isspace((u8)s->t[x - 1])) x--;
@@ -1236,12 +1452,16 @@ PROC(EditWndProc) {
         edSelect(w, s, x, p);
         return 0;
     }
+    // The numbers are virtual key codes: 0x25 to 0x28 left, up, right, down; 0x21, 0x22 Page Up and Down;
+    // 0x24 Home, 0x23 End, 0x2d Insert, 0x2e Delete. A plain arrow with a selection only removes the
+    // selection.
     case WM_KEYDOWN: {
         bool sh = keys[0x10] & 0x80, ct = keys[0x11] & 0x80;
         if (s->ln.empty()) layoutEd(w, s);
         int li = lineOf(s, s->e);
         Line l = s->ln[li];
         int e = s->e, n = s->t.size();
+        // Moves the caret to line `to`, as near as possible to the column where the walk up or down began.
         auto vert = [&](int to) {
             Draw q(w);
             if (!q.d) return;
@@ -1253,12 +1473,14 @@ PROC(EditWndProc) {
             int k = 0;
             while (k < t.len && edW(w, s, f, t.at, k + 1) <= s->wantX + f->m.avg / 2) k++;
             int keepX = s->wantX;
+            // The end of a wrapped line is the start of the next one, so stay one character before it.
             if (k == t.len && !t.hard && to + 1 < (int)s->ln.size() && k) k--;
             edMove(w, s, t.at + k, sh);
             s->wantX = keepX;
         };
         Draw q(w);
         if (q.d && s->font) selectObj(q.h, s->font);
+        // vis: lines per page.
         int vis = q.d ? std::max(1, editRc(w, s, fontOf(q.d)).h() / fontOf(q.d)->m.h) : 1;
         switch (wp) {
         case 0x25:
@@ -1303,6 +1525,8 @@ PROC(EditWndProc) {
                 edMove(w, s, e + 1, sh);
             break;
         case 0x21:
+            // Move `top` and the caret by the same number of lines, so that the caret keeps its height in the
+            // window.
             if (multi(w)) {
                 s->top = std::max(0, s->top - vis);
                 vert(li - vis);
@@ -1326,6 +1550,7 @@ PROC(EditWndProc) {
             break;
         case 0x2e:
             if (ro) break;
+            // Shift+Delete cuts, Ctrl+Insert copies, Shift+Insert pastes.
             if (sh && s->s != s->e) {
                 clipSetText(sel());
                 edReplace(w, s, "", true, true);
@@ -1334,6 +1559,7 @@ PROC(EditWndProc) {
             if (s->s == s->e) {
                 if (e >= n) break;
                 s->s = e;
+                // A line break is two characters and goes as one.
                 s->e = e + (s->t[e] == '\r' && e + 1 < n ? 2 : 1);
             }
             edReplace(w, s, "", true, true);
@@ -1347,6 +1573,8 @@ PROC(EditWndProc) {
         }
         return 1;
     }
+    // Control characters: 3 Ctrl+C, 22 Ctrl+V, 24 Ctrl+X, 26 Ctrl+Z, 8 Backspace, 13 Enter, 10 Ctrl+Enter, 9
+    // Tab.
     case WM_CHAR: {
         if (wp == 3) {
             sendMsg(w, WM_COPY);
@@ -1375,8 +1603,8 @@ PROC(EditWndProc) {
             return 1;
         }
         if (wp == 13 || wp == 10) {
-            if (multi(w))
-                edReplace(w, s, "\r\n", true, true);
+            if (multi(w)) edReplace(w, s, "\r\n", true, true);
+            // #32770 is the class of dialogs, where Enter does not beep.
             else if (!(topOf(w)->cls->name == "#32770"))
                 beep();
             return 1;
@@ -1405,6 +1633,7 @@ PROC(EditWndProc) {
         if (s->s != s->e && !ro) edReplace(w, s, "", true, true);
         return 0;
     case WM_UNDO:
+    // EM_UNDO
     case WM_USER + 23: {
         bool c0 = s->canUndo;
         edUndo(w, s);
@@ -1416,6 +1645,7 @@ PROC(EditWndProc) {
         if (s->font) selectObj(q.h, s->font);
         int vis = std::max(1, editRc(w, s, fontOf(q.d)).h() / fontOf(q.d)->m.h);
         int t = s->top;
+        // Scroll codes: 0, 1 a line, 2, 3 a page, 4, 5 the thumb, 6, 7 start and end.
         switch (wp) {
         case 0: t--; break;
         case 1: t++; break;
@@ -1444,7 +1674,10 @@ PROC(EditWndProc) {
         if (!wraps(w)) edScrollTo(w, s, s->top, x);
         return 0;
     }
+    // From here the messages of the edit control (EM_). GETSEL: start in the low, end in the high word.
     case WM_USER: return (u32)std::max(s->s, s->e) << 16 | (u16)std::min(s->s, s->e);
+    // SETSEL. A start of -1 removes the selection, an end of -1 or 0x7fff is the end of the text. wParam 1:
+    // do not scroll.
     case WM_USER + 1: {
         int x = LO(lp), y = HI(lp);
         if (x == 0xffff) {
@@ -1454,12 +1687,14 @@ PROC(EditWndProc) {
         edSelect(w, s, x, y, !wp);
         return 1;
     }
+    // GETRECT
     case WM_USER + 2: {
         Draw q(w);
         if (q.d && s->font) selectObj(q.h, s->font);
         if (q.d) putRc(lp, editRc(w, s, fontOf(q.d)));
         return 0;
     }
+    // SETRECT and SETRECTNP; the second does not redraw. A null pointer brings our own rectangle back.
     case WM_USER + 3:
     case WM_USER + 4:
         s->ownRc = HI(lp);
@@ -1468,17 +1703,25 @@ PROC(EditWndProc) {
         if (m == WM_USER + 3) invalidate(w);
         edCaret(w, s, false);
         return 0;
+    // SCROLL
     case WM_USER + 5: sendMsg(w, WM_VSCROLL, wp); return 1;
+    // LINESCROLL: lines in the low word, characters in the high word, 8 pixels each.
     case WM_USER + 6: edScrollTo(w, s, s->top + (s16)LO(lp), s->xo + (s16)HI(lp) * 8); return 1;
+    // GETMODIFY and SETMODIFY
     case WM_USER + 8: return s->mod;
     case WM_USER + 9: s->mod = wp; return 0;
+    // GETLINECOUNT
     case WM_USER + 10:
         if (s->ln.empty()) layoutEd(w, s);
         return s->ln.size();
+    // LINEINDEX: position of the first character of a line; -1 is the line with the caret.
     case WM_USER + 11: {
         int i = wp == 0xffff ? lineOf(s, s->e) : (int)wp;
         return i < (int)s->ln.size() ? s->ln[i].at : 0xffff;
     }
+    // SETHANDLE and GETHANDLE. The program shares a block of its local heap with the control, as Notepad does
+    // to load and save. We keep the text ourselves and copy it from or into that block at these two calls.
+    // The segment is the program's data segment, whose selector is the instance handle with bit 0 set.
     case WM_USER + 12: {
         s->mem = wp;
         u16 ds = w->inst | 1;
@@ -1495,6 +1738,7 @@ PROC(EditWndProc) {
     case WM_USER + 13: {
         u16 ds = w->inst | 1;
         int n = s->t.size() + 1;
+        // 2: movable. It grows with 32 bytes to spare.
         if (!s->mem)
             s->mem = lalloc(ds, 2, n);
         else if (lsize(ds, s->mem) < n)
@@ -1507,13 +1751,16 @@ PROC(EditWndProc) {
         }
         return s->mem;
     }
+    // GETTHUMB
     case WM_USER + 14: return s->top;
+    // LINELENGTH: wParam is a position in the line, not its number.
     case WM_USER + 17: {
         int p = wp == 0xffff ? s->e : (int)wp;
         if (s->ln.empty()) return 0;
         Line &l = s->ln[lineOf(s, p)];
         return l.len;
     }
+    // REPLACESEL. It cannot be undone.
     case WM_USER + 18: {
         string t = gstr(lp);
         if (s->s != s->e && !t.empty()) {
@@ -1524,6 +1771,7 @@ PROC(EditWndProc) {
         s->canUndo = false;
         return 1;
     }
+    // GETLINE: the first word of the buffer is its size. The text gets an end mark only if there is room.
     case WM_USER + 20: {
         if (wp >= s->ln.size()) return 0;
         int mx = r16(lp);
@@ -1533,28 +1781,54 @@ PROC(EditWndProc) {
         if (n && n < mx) w8(lp + n, 0);
         return n;
     }
+    // LIMITTEXT. 0 stands for the maximum.
     case WM_USER + 21: s->limit = wp ? wp : multi(w) ? 65000 : 32767; return wp;
+    // CANUNDO
     case WM_USER + 22: return s->canUndo;
+    // FMTLINES: accepted, but GETHANDLE and WM_GETTEXT never contain the breaks of wrapped lines.
     case WM_USER + 24: return wp;
+    // LINEFROMCHAR
     case WM_USER + 25: return lineOf(s, wp == 0xffff ? std::min(s->s, s->e) : (int)wp);
+    // SETTABSTOPS: only the first stop is used, as the distance of all of them.
     case WM_USER + 27:
         s->tabs = wp && HI(lp) ? r16(lp) : 32;
         layoutEd(w, s);
         invalidate(w);
         return 1;
+    // SETPASSWORDCHAR
     case WM_USER + 28:
         s->pass = wp;
         invalidate(w);
         return 0;
+    // EMPTYUNDOBUFFER
     case WM_USER + 29: s->canUndo = false; return 0;
+    // GETFIRSTVISIBLELINE
     case WM_USER + 30: return multi(w) ? s->top : 0;
+    // SETREADONLY
     case WM_USER + 31: w->style = wp ? w->style | 0x800 : w->style & ~0x800; return 1;
+    // GETPASSWORDCHAR
     case WM_USER + 34: return s->pass;
     }
     return defWindow(w, m, wp, lp);
 }
 
 // ---- list box
+//
+// List boxes, and the list part of a combo box ("ComboLBox"), which uses the same window procedure; then
+// s->combo is the combo box. Such a list never notifies the program itself but reports to the combo box, see
+// lbTell().
+//
+// Styles (LBS_) used below: 1 notify the parent, 2 sorted, 8 several items can be selected, 0x10 owner-draw,
+// 0x20 owner-draw with a height for each item, 0x40 owner-draw with texts, 0x80 tab stops, 0x100 any height,
+// 0x200 several columns, 0x400 the parent sees the keys first, 0x800 extended selection (Shift, Ctrl and
+// dragging), 0x1000 keep the scroll bar when all items fit.
+// Notifications: 1 selection changed, 2 double click, 3 canceled, 4 and 5 focus gained and lost.
+//
+// The structures for owner-draw items are built on the program's stack. Their first word is the kind of
+// control: 2 list box, 3 combo box. The second is its id.
+
+// One item. t: its text, data: the program's value (in an owner-draw list without texts this is the item
+// itself), h: its height with style 0x20.
 struct LI {
     string t;
     u32 data = 0;
@@ -1562,6 +1836,10 @@ struct LI {
     int h = 0;
 };
 
+// top: the first visible item. cur: the selected item, with multiple selection the one with the focus frame.
+// anchor: where a range selected with Shift begins. ih: height of an item, colW: width of a column (0: not
+// set), ext: LB_SETHORIZONTALEXTENT, which is only stored. tabs, tabv: tab stops in quarters of the average
+// character width, as one distance or as a list.
 struct ListSt : State {
     vector<LI> it;
     int top = 0, cur = -1, anchor = -1, ih = 16, colW = 0, ext = 0, xo = 0;
@@ -1572,6 +1850,8 @@ struct ListSt : State {
     vector<int> tabv;
 };
 
+// lbOd: owner-draw. lbStr: the items have texts. lbMulti: more than one can be selected. lbTo: who gets the
+// messages about owner-draw items and keys.
 static bool lbOd(Wnd *w) {
     return w->style & 0x30;
 }
@@ -1588,6 +1868,7 @@ static Wnd *lbTo(Wnd *w, ListSt *s) {
     return s->combo ? s->combo : w->parent == desk && w->owner ? w->owner : w->parent;
 }
 
+// Notifies the parent, if style 1 asks for it, or the combo box by a message of our own (WM_USER + 100).
 static void lbTell(Wnd *w, ListSt *s, int code) {
     if (s->combo)
         sendMsg(s->combo, WM_USER + 100, code);
@@ -1599,6 +1880,7 @@ static int itemH(Wnd *w, ListSt *s, int i) {
     return (w->style & 0x20) && i < (int)s->it.size() ? std::max(1, s->it[i].h) : std::max(1, s->ih);
 }
 
+// Rows that fit in the window, at least 1.
 static int lbRows(Wnd *w, ListSt *s) {
     return std::max(1, w->cr.h() / std::max(1, s->ih));
 }
@@ -1607,8 +1889,10 @@ static int lbColW(Wnd *w, ListSt *s) {
     return s->colW ? s->colW : 120;
 }
 
+// The rectangle of item i in client coordinates, also for items above or below the visible part.
 static Rc itemRc(Wnd *w, ListSt *s, int i) {
     int W0 = w->cr.w();
+    // Columns fill from top to bottom. k is negative for items left of the first visible column.
     if (w->style & 0x200) {
         int r = lbRows(w, s), k = i - s->top;
         if (k < 0) k -= r - 1;
@@ -1623,6 +1907,7 @@ static Rc itemRc(Wnd *w, ListSt *s, int i) {
     return {0, y, W0, y + itemH(w, s, i)};
 }
 
+// How many items are completely visible.
 static int lbVis(Wnd *w, ListSt *s) {
     if (w->style & 0x200) return lbRows(w, s) * std::max(1, w->cr.w() / lbColW(w, s));
     if (!(w->style & 0x20)) return lbRows(w, s);
@@ -1635,6 +1920,7 @@ static int lbVis(Wnd *w, ListSt *s) {
     return std::max(1, n);
 }
 
+// Draws item i into DC `h`. act: why, as in drawItem().
 static void lbItem(Wnd *w, ListSt *s, u16 h, int i, int act = 1) {
     DC *d = dcOf(h);
     if (!d || i < s->top || i >= (int)s->it.size()) return;
@@ -1643,6 +1929,8 @@ static void lbItem(Wnd *w, ListSt *s, u16 h, int i, int act = 1) {
     LI &e = s->it[i];
     bool foc = s->foc && s->cur == i;
     if (lbOd(w)) {
+        // DRAWITEMSTRUCT, see drawItem(). For a combo box the message names the combo box and goes to its
+        // parent.
         Stack q(26);
         w16(q.p, s->combo ? 3 : 2);
         w16(q.p + 2, s->combo ? s->combo->id : w->id);
@@ -1664,10 +1952,12 @@ static void lbItem(Wnd *w, ListSt *s, u16 h, int i, int act = 1) {
     d->bkmode = 1;
     u32 cr = e.sel ? sysColor(14) : tc;
     string t = e.t;
+    // Text with tabs: draw the pieces between them and go to the next stop after each.
     if (w->style & 0x80 && t.find('\t') != string::npos) {
         int x = r.l + 2 - s->xo, k = 0;
         string q;
         size_t p = 0;
+        // The first tab stop to the right of px, by the list or, after its end, by the common distance.
         auto stop = [&](int px) {
             int un = fontOf(d)->m.avg;
             for (int v : s->tabv)
@@ -1690,12 +1980,14 @@ static void lbItem(Wnd *w, ListSt *s, u16 h, int i, int act = 1) {
     if (foc) drawFocus(d, r);
 }
 
+// Prepares the DC: font, and the colors from WM_CTLCOLOR (2 is "list box"). br receives the background brush.
 static void lbPrep(Wnd *w, ListSt *s, u16 h, OP *br) {
     if (s->font) selectObj(h, s->font);
     u16 b = ctlColor(s->combo ? s->combo : w, h, 2);
     if (br) *br = obj(b, OBrush);
 }
 
+// Draws one item at once. If a part of the window still waits for WM_PAINT, all of it does.
 static void lbDraw1(Wnd *w, ListSt *s, int i, int act = 1) {
     if (i < 0 || !reallyVisible(w) || !s->redraw || !w->upd.empty()) {
         if (i >= 0 && reallyVisible(w) && s->redraw) invalidate(w);
@@ -1707,8 +1999,10 @@ static void lbDraw1(Wnd *w, ListSt *s, int i, int act = 1) {
     releaseDC(h);
 }
 
+// Brings the scroll bars up to date, and shows or hides the vertical one as needed.
 static void lbBar(Wnd *w, ListSt *s) {
     int n = s->it.size(), vis = lbVis(w, s);
+    // With columns the horizontal bar counts columns.
     if (w->style & 0x200) {
         if (w->style & WsH) {
             int r = lbRows(w, s), cols = (n + r - 1) / r, vc = std::max(1, w->cr.w() / lbColW(w, s));
@@ -1721,6 +2015,8 @@ static void lbBar(Wnd *w, ListSt *s) {
         }
         return;
     }
+    // The mark "LBV" says that the list was created with WS_VSCROLL. The style bit itself comes and goes with
+    // the bar.
     if (!(w->style & (WsV | 0x10000000u)) && !(w->props.count("LBV"))) return;
     if (!w->props.count("LBV")) {
         if (!(w->style & WsV)) return;
@@ -1742,6 +2038,7 @@ static void lbBar(Wnd *w, ListSt *s) {
         paintBar(w, 1, 0);
 }
 
+// Makes item t the first visible one, as far as possible: the list does not scroll past its end.
 static void lbTop(Wnd *w, ListSt *s, int t) {
     int n = s->it.size();
     t = std::clamp(t, 0, std::max(0, n - 1));
@@ -1756,11 +2053,13 @@ static void lbTop(Wnd *w, ListSt *s, int t) {
     if (s->redraw) updateWindow(w);
 }
 
+// Scrolls as little as needed to make item i visible.
 static void lbShow(Wnd *w, ListSt *s, int i) {
     if (i < 0) return;
     if (i < s->top)
         lbTop(w, s, i);
     else {
+        // Items of different heights: go on one by one until it fits.
         if (w->style & 0x20) {
             while (i > s->top && itemRc(w, s, i).b > w->cr.h()) {
                 int o = s->top;
@@ -1774,6 +2073,7 @@ static void lbShow(Wnd *w, ListSt *s, int i) {
     }
 }
 
+// Selects item i alone (single selection), -1 for none.
 static void lbSel(Wnd *w, ListSt *s, int i) {
     int o = s->cur;
     if (o >= 0 && o < (int)s->it.size() && o != i) {
@@ -1789,6 +2089,8 @@ static void lbSel(Wnd *w, ListSt *s, int i) {
     }
 }
 
+// Compares two items for sorting: < 0, 0 or > 0. Without texts the program does it, by WM_COMPAREITEM with a
+// COMPAREITEMSTRUCT of 18 bytes: kind, id, window, then number and value of both items.
 static int lbCompare(Wnd *w, ListSt *s, const LI &x, const LI &y) {
     if (lbStr(w)) return cmpText(x.t, y.t, true);
     Stack q(18);
@@ -1803,7 +2105,10 @@ static int lbCompare(Wnd *w, ListSt *s, const LI &x, const LI &y) {
     return (s16)LO(sendMsg(c0->parent, WM_COMPAREITEM, c0->id, q.p));
 }
 
+// Inserts an item and returns its index. sort: at its place if the list is sorted, else at `at` (-1: the
+// end).
 static int lbAdd(Wnd *w, ListSt *s, LI e, int at, bool sort) {
+    // Binary search. Stops at the first equal item it meets.
     if (sort && (w->style & 2)) {
         int lo = 0, hi = s->it.size();
         while (lo < hi) {
@@ -1820,6 +2125,8 @@ static int lbAdd(Wnd *w, ListSt *s, LI e, int at, bool sort) {
         at = lo;
     }
     if (at < 0 || at > (int)s->it.size()) at = s->it.size();
+    // Ask for the height of this item: WM_MEASUREITEM with a MEASUREITEMSTRUCT of 14 bytes. Offset 8 is the
+    // height, which we fill with the normal one before.
     if (w->style & 0x20) {
         Stack q(14);
         w16(q.p, s->combo ? 3 : 2);
@@ -1840,6 +2147,7 @@ static int lbAdd(Wnd *w, ListSt *s, LI e, int at, bool sort) {
     return at;
 }
 
+// Makes an item from the lParam of a message: a text, or the bare value.
 static LI lbNew(Wnd *w, FP lp) {
     LI e;
     if (lbStr(w))
@@ -1849,6 +2157,9 @@ static LI lbNew(Wnd *w, FP lp) {
     return e;
 }
 
+// Searches from the item after `from` to the end and on from the start, -1 if there is none. Compares the
+// beginning of the texts without regard to capitals; exact: the whole text. raw: the value, for lists without
+// texts.
 static int lbFind(Wnd *w, ListSt *s, int from, const string &t, bool exact, FP raw) {
     int n = s->it.size();
     for (int k = 1; k <= n; k++) {
@@ -1862,11 +2173,15 @@ static int lbFind(Wnd *w, ListSt *s, int from, const string &t, bool exact, FP r
     return -1;
 }
 
+// LB_DIR: adds the files that match `spec` (a DOS path with wildcards) and returns the index of the last one.
+// attr: 0x10 also folders as "[name]", 0x4000 also drives, 0x8000 only those and no files.
 static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
     string f = dosFull(spec);
     size_t k = f.rfind('\\');
     string dir = f.substr(0, k + 1), pat = upper(f.substr(k + 1)), h;
     vector<string> fs, ds;
+    // DOS wildcards: name and extension are compared separately. "*" matches the rest, "?" any one character
+    // or none.
     auto match = [&](string n) {
         auto split = [](const string &q, string &x, string &y) {
             size_t d = q.rfind('.');
@@ -1893,6 +2208,7 @@ static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
         if (DIR *d = opendir(h.c_str())) {
             while (dirent *e = readdir(d)) {
                 string n = upper(e->d_name);
+                // Leave out names that begin with a dot (hidden on the Mac) and names that are not 8.3.
                 if (n[0] == '.' && n != "..") continue;
                 size_t dt = n.find('.');
                 if (n != ".." && ((dt == string::npos ? n.size() : dt) > 8 ||
@@ -1901,6 +2217,7 @@ static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
                 struct stat q;
                 if (stat((h + "/" + e->d_name).c_str(), &q)) continue;
                 if (S_ISDIR(q.st_mode)) {
+                    // The root folder of a drive has no "..".
                     if ((attr & 0x10) && !(n == ".." && dir.size() <= 3)) ds.push_back("[" + n + "]");
                 } else if (!(attr & 0x8000) && match(n))
                     fs.push_back(n);
@@ -1908,6 +2225,8 @@ static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
             closedir(d);
         }
     int r = -1;
+    // Files first, then folders, all in lower case; a sorted list puts them in its own order. C: is the only
+    // drive.
     for (auto &x : fs)
         r = lbAdd(w, s, {[&] {
             string q = x;
@@ -1926,9 +2245,12 @@ static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
     return r;
 }
 
+// A click on item i, or the same from the keyboard.
 static void lbClick(Wnd *w, ListSt *s, int i, bool shift, bool ctrl) {
     if (lbMulti(w)) {
         if (w->style & 0x800) {
+            // Extended selection. Shift selects from the anchor to here, Ctrl keeps what was selected and
+            // toggles this item, a plain click selects it alone.
             int an = s->anchor < 0 ? i : s->anchor;
             if (shift) {
                 for (int k = 0; k < (int)s->it.size(); k++) {
@@ -1959,6 +2281,8 @@ static void lbClick(Wnd *w, ListSt *s, int i, bool shift, bool ctrl) {
         lbSel(w, s, i);
 }
 
+// The item under a point, -1 for none. A point above the window gives the item before the first visible one,
+// a point below the window the last item.
 static int lbHit(Wnd *w, ListSt *s, int x, int y) {
     if (w->style & 0x200) {
         int r = lbRows(w, s);
@@ -1973,6 +2297,8 @@ static int lbHit(Wnd *w, ListSt *s, int x, int y) {
     return s->it.empty() ? -1 : y >= w->cr.h() ? (int)s->it.size() - 1 : -1;
 }
 
+// Shortens the list so that no item is cut off at the bottom. Not with own heights, columns or style 0x100,
+// and not in a combo box, which does this itself.
 static void lbFit(Wnd *w, ListSt *s) {
     if (w->style & 0x320 || s->combo || !s->ih) return;
     int e = w->cr.h() % s->ih;
@@ -1991,6 +2317,7 @@ PROC(ListboxWndProc) {
     u16 m = a[1];
     u32 wp = a[2], lp = a[3];
     int n = s->it.size();
+    // ok(i): there is an item i. fontH(): the height of the font.
     auto ok = [&](int i) {
         return i >= 0 && i < n;
     };
@@ -2004,17 +2331,22 @@ PROC(ListboxWndProc) {
     switch (m) {
     case WM_CREATE: {
         FP cs = lp;
+        // A combo box passes its window handle as the last parameter of CreateWindow, the first field of
+        // CREATESTRUCT.
         if (cb) s->combo = W(LO(r32(cs)));
         if (lbMulti(w)) s->cur = 0;
+        // The border goes around the given rectangle, not inside it.
         if ((w->style & WsBorder) && !s->combo) {
             Rc r = w->wr;
             setPos(w, 0, {r.l - 1, r.t - 1, r.r + 1, r.b + 1}, 0x1c);
         }
+        // The bar appears when there is something to scroll, see lbBar().
         if (w->style & WsV) {
             w->props["LBV"] = 1;
             w->style &= ~WsV;
         }
         s->ih = fontH();
+        // Style 0x10: one height for all items, asked for once and before there are any.
         if ((w->style & 0x10) && !s->combo) {
             Stack q(14);
             w16(q.p, 2);
@@ -2036,6 +2368,7 @@ PROC(ListboxWndProc) {
         }
         return 0;
     case WM_ERASEBKGND: return 1;
+    // DLGC_: 1 wants the arrow keys, 0x80 wants characters.
     case WM_GETDLGCODE: return 0x81;
     case WM_SETFONT:
         s->font = wp;
@@ -2052,6 +2385,7 @@ PROC(ListboxWndProc) {
         }
         return 0;
     case WM_ENABLE: invalidate(w); return 0;
+    // 3 (MA_NOACTIVATE): a click on a dropped list must not take the activation from the program's window.
     case WM_MOUSEACTIVATE:
         if (cb && w->parent == desk) return 3;
         break;
@@ -2064,6 +2398,7 @@ PROC(ListboxWndProc) {
         if (d && br) fillBrush(d, {0, 0, w->cr.w(), w->cr.h()}, br);
         if (s->redraw)
             for (int i = s->top; i < (int)s->it.size(); i++) {
+                // Draw only visible items that touch the damaged area.
                 Rc q = itemRc(w, s, i);
                 if (w->style & 0x200 ? q.l >= w->cr.w() : q.t >= w->cr.h()) break;
                 if (!isect(q, r).empty()) lbItem(w, s, h, i);
@@ -2086,6 +2421,8 @@ PROC(ListboxWndProc) {
         if (!s->combo) setFocus(w);
         if (W(a[0]) != w) return 0;
         int x = (s16)LO(lp), y = (s16)HI(lp);
+        // An open combo box list has captured the mouse and gets every click. One on its scroll bar scrolls,
+        // one anywhere else closes the list without a choice.
         if (s->combo && !Rc{0, 0, w->cr.w(), w->cr.h()}.has(x, y)) {
             Rc q = scrollRect(w, 1);
             if (q.has(x + w->cr.l, y + w->cr.t)) {
@@ -2099,12 +2436,14 @@ PROC(ListboxWndProc) {
         int i = lbHit(w, s, x, y);
         capture = w;
         s->drag = true;
+        // wParam bits: 4 Shift, 8 Ctrl.
         if (ok(i)) lbClick(w, s, i, wp & 4, wp & 8);
         return 1;
     }
     case WM_MOUSEMOVE: {
         int x = (s16)LO(lp), y = (s16)HI(lp);
         bool in = Rc{0, 0, w->cr.w(), w->cr.h()}.has(x, y);
+        // In a combo box the selection follows the pointer without a button, as in a menu.
         if (s->combo ? (in || s->drag) : s->drag) {
             int i = lbHit(w, s, x, y);
             if (ok(i) && i != s->cur && !(w->style & 8)) {
@@ -2117,6 +2456,8 @@ PROC(ListboxWndProc) {
         return 0;
     }
     case WM_LBUTTONUP:
+        // Releasing the button chooses the item only if it was pressed in the list as well. The release of
+        // the click that opened the list does nothing.
         if (s->combo) {
             bool in = Rc{0, 0, w->cr.w(), w->cr.h()}.has((s16)LO(lp), (s16)HI(lp));
             if (s->drag && in) lbTell(w, s, 1);
@@ -2138,6 +2479,8 @@ PROC(ListboxWndProc) {
         return 0;
     }
     case WM_KEYDOWN: {
+        // WM_VKEYTOITEM: the answer is -2 if the program did everything itself, an index to select, or -1 for
+        // the normal effect of the key.
         if (w->style & 0x400) {
             int r = (s16)LO(sendMsg(lbTo(w, s), WM_VKEYTOITEM, wp, (u32)std::max(0, s->cur) << 16 | w->h));
             if (r == -2) return 0;
@@ -2149,6 +2492,7 @@ PROC(ListboxWndProc) {
                 return 0;
             }
         }
+        // v: items per page, rw: how far Left and Right go (one column).
         int i = s->cur, v = lbVis(w, s), rw = w->style & 0x200 ? lbRows(w, s) : 1;
         switch (wp) {
         case 0x26: i--; break;
@@ -2159,6 +2503,7 @@ PROC(ListboxWndProc) {
         case 0x22: i += std::max(1, v - 1); break;
         case 0x24: i = 0; break;
         case 0x23: i = n - 1; break;
+        // The space bar toggles the item with multiple selection.
         case 0x20:
             if (lbMulti(w) && ok(i)) {
                 lbClick(w, s, i, false, w->style & 0x800);
@@ -2169,6 +2514,7 @@ PROC(ListboxWndProc) {
         }
         i = std::clamp(i, 0, std::max(0, n - 1));
         if (!n) return 0;
+        // Style 8: the arrow keys only move the focus frame.
         if (w->style & 8) {
             int o = s->cur;
             s->cur = i;
@@ -2185,6 +2531,7 @@ PROC(ListboxWndProc) {
         return 0;
     }
     case WM_CHAR: {
+        // WM_CHARTOITEM: the same for characters.
         if (w->style & 0x400) {
             int r = (s16)LO(sendMsg(lbTo(w, s), WM_CHARTOITEM, wp, (u32)std::max(0, s->cur) << 16 | w->h));
             if (r == -2) return 0;
@@ -2194,6 +2541,7 @@ PROC(ListboxWndProc) {
                 return 0;
             }
         }
+        // A letter goes to the next item that begins with it, then also to folders, as in "[windows]".
         if (wp > 32 && lbStr(w) && n) {
             int i = lbFind(w, s, s->cur, string(1, (char)wp), false, 0);
             if (i < 0) i = lbFind(w, s, s->cur, "[" + string(1, (char)wp), false, 0);
@@ -2204,6 +2552,7 @@ PROC(ListboxWndProc) {
         }
         return 0;
     }
+    // Scroll codes: 0, 1 one item, 2, 3 a page, 4, 5 the thumb.
     case WM_VSCROLL: {
         int t = s->top, v = lbVis(w, s);
         switch (wp) {
@@ -2234,6 +2583,7 @@ PROC(ListboxWndProc) {
         lbTop(w, s, t);
         return 0;
     }
+    // Owner-draw: the program can free what belongs to each item. DELETEITEMSTRUCT is 12 bytes.
     case WM_DESTROY:
         if (lbOd(w))
             for (int i = 0; i < n; i++) {
@@ -2246,10 +2596,13 @@ PROC(ListboxWndProc) {
                 sendMsg(lbTo(w, s), WM_DELETEITEM, w->id, q.p);
             }
         return 0;
+    // From here the messages of the list box (LB_). ADDSTRING; the answer of all of them is -1 on an error.
     case WM_USER + 1: return lbAdd(w, s, lbNew(w, lp), -1, true);
+    // INSERTSTRING: at the index in wParam, never sorted.
     case WM_USER + 2:
         if ((s16)wp > n) return -1;
         return lbAdd(w, s, lbNew(w, lp), (s16)wp, false);
+    // DELETESTRING: returns how many are left.
     case WM_USER + 3:
         if (!ok(wp)) return -1;
         s->it.erase(s->it.begin() + wp);
@@ -2261,6 +2614,7 @@ PROC(ListboxWndProc) {
         invalidate(w);
         lbBar(w, s);
         return s->it.size();
+    // RESETCONTENT
     case WM_USER + 5:
         s->it.clear();
         s->top = 0;
@@ -2271,6 +2625,7 @@ PROC(ListboxWndProc) {
             lbBar(w, s);
         }
         return 1;
+    // SETSEL, for multiple selection. The item is in lParam, -1 means all.
     case WM_USER + 6: {
         if (!lbMulti(w)) return -1;
         int i = (s16)LO(lp);
@@ -2286,6 +2641,7 @@ PROC(ListboxWndProc) {
         }
         return 0;
     }
+    // SETCURSEL, for single selection. -1 removes the selection, and then -1 is also the answer.
     case WM_USER + 7: {
         int i = (s16)wp;
         if (i >= n || lbMulti(w)) return -1;
@@ -2302,8 +2658,11 @@ PROC(ListboxWndProc) {
         lbSel(w, s, i);
         return i;
     }
+    // GETSEL
     case WM_USER + 8: return ok(wp) ? s->it[wp].sel : -1;
+    // GETCURSEL
     case WM_USER + 9: return s->cur >= 0 && (lbMulti(w) || ok(s->cur)) ? s->cur : -1;
+    // GETTEXT: copies the text, or the value of 4 bytes, and returns the length.
     case WM_USER + 10:
         if (!ok(wp)) return -1;
         if (!lbStr(w)) {
@@ -2315,23 +2674,31 @@ PROC(ListboxWndProc) {
             pstr(lp, t);
             return t.size();
         }
+    // GETTEXTLEN
     case WM_USER + 11: return ok(wp) ? (lbStr(w) ? s->it[wp].t.size() : 4) : -1;
+    // GETCOUNT
     case WM_USER + 12: return n;
+    // SELECTSTRING: finds an item and selects it.
     case WM_USER + 13: {
         int i = n && !lbMulti(w) ? lbFind(w, s, (s16)wp, lbStr(w) ? gstr(lp) : "", false, lp) : -1;
         if (i >= 0) lbSel(w, s, i);
         return i;
     }
+    // DIR
     case WM_USER + 14: return lbDir(w, s, wp, gstr(lp));
+    // GETTOPINDEX
     case WM_USER + 15: return s->top;
+    // FINDSTRING, and below FINDSTRINGEXACT
     case WM_USER + 16: return n ? lbFind(w, s, (s16)wp, lbStr(w) ? gstr(lp) : "", false, lp) : -1;
     case WM_USER + 35: return n ? lbFind(w, s, (s16)wp, lbStr(w) ? gstr(lp) : "", true, lp) : -1;
+    // GETSELCOUNT
     case WM_USER + 17: {
         if (!lbMulti(w)) return -1;
         int k = 0;
         for (auto &e : s->it) k += e.sel;
         return k;
     }
+    // GETSELITEMS: the numbers of the selected items as words, at most wParam of them.
     case WM_USER + 18: {
         if (!lbMulti(w)) return -1;
         u32 k = 0;
@@ -2339,6 +2706,7 @@ PROC(ListboxWndProc) {
             if (s->it[i].sel) w16(lp + 2 * k++, i);
         return k;
     }
+    // SETTABSTOPS: one number is a distance, several are positions.
     case WM_USER + 19:
         s->tabv.clear();
         if (wp == 1)
@@ -2346,23 +2714,29 @@ PROC(ListboxWndProc) {
         else
             for (u32 i = 0; i < wp; i++) s->tabv.push_back(r16(lp + i * 2));
         return 1;
+    // GETHORIZONTALEXTENT, SETHORIZONTALEXTENT
     case WM_USER + 20: return s->ext;
     case WM_USER + 21: s->ext = wp; return 0;
+    // SETCOLUMNWIDTH
     case WM_USER + 22:
         s->colW = wp;
         invalidate(w);
         return 0;
+    // SETTOPINDEX
     case WM_USER + 24: lbTop(w, s, wp); return 0;
+    // GETITEMRECT
     case WM_USER + 25: {
         if (!ok(wp)) return -1;
         putRc(lp, itemRc(w, s, wp));
         return 1;
     }
+    // GETITEMDATA, SETITEMDATA
     case WM_USER + 26: return ok(wp) ? s->it[wp].data : -1;
     case WM_USER + 27:
         if (!ok(wp)) return -1;
         s->it[wp].data = lp;
         return 1;
+    // SELITEMRANGE: first item in the low, last in the high word of lParam.
     case WM_USER + 28:
         if (!lbMulti(w)) return -1;
         for (int i = LO(lp); i <= HI(lp) && ok(i); i++)
@@ -2371,11 +2745,13 @@ PROC(ListboxWndProc) {
                 lbDraw1(w, s, i, 2);
             }
         return 0;
+    // SETCARETINDEX, GETCARETINDEX
     case WM_USER + 31:
         s->cur = wp;
         lbShow(w, s, wp);
         return 0;
     case WM_USER + 32: return s->cur;
+    // SETITEMHEIGHT, GETITEMHEIGHT
     case WM_USER + 33:
         if (!LO(lp) || LO(lp) > 255) return -1;
         if (w->style & 0x20) {
@@ -2390,6 +2766,21 @@ PROC(ListboxWndProc) {
 }
 
 // ---- combo box
+//
+// A combo box is a parent for up to two controls: an edit (`ed`) and a list (`lb`, class ComboLBox).
+//   kind 1 (CBS_SIMPLE)         edit, and the list always visible below it, as a child window
+//   kind 2 (CBS_DROPDOWN)       edit, a gap of 8 pixels, a button; the list is a pop-up window
+//   kind 3 (CBS_DROPDOWNLIST)   no edit; the combo box draws the selected item itself
+//
+// Styles (CBS_) besides the kind: 0x10 and 0x20 owner-draw as in a list box, 0x100 sorted, 0x200 owner-draw
+// with texts, 0x400 any height of the list.
+// Notifications: 1 selection changed, 2 double click, 3 and 4 focus gained and lost, 5 text changed, 6 text
+// about to be drawn, 7 list opens, 8 list closed, 9 choice made, 10 choice canceled.
+//
+// The state. open: the list is down. down: the button is drawn pressed. dropH: height of the open list.
+// saved: the selection when the list opened, for Escape. bh: height of the closed box. ih: height of an item
+// (0: from the font). ext: the extended user interface (CB_SETEXTENDEDUI), where the down arrow opens the
+// list and F4 does nothing.
 struct ComboSt : State {
     Wnd *ed = nullptr, *lb = nullptr;
     u16 font = 0;
@@ -2402,17 +2793,20 @@ static int cbKind(Wnd *w) {
     return w->style & 3;
 }
 
+// The rectangle of the button, empty for kind 1.
 static Rc cbBtn(Wnd *w, ComboSt *s) {
     int W0 = w->cr.w();
     return cbKind(w) == 1 ? Rc{} : Rc{W0 - 17, 0, W0, s->bh};
 }
 
+// Draws the box without its edit control. t: the frame around the text, b: the button.
 static void cbPaint(Wnd *w, ComboSt *s, u16 h) {
     DC *d = dcOf(h);
     if (!d) return;
     if (s->font) selectObj(h, s->font);
     int W0 = w->cr.w();
     Rc b = cbBtn(w, s), t{0, 0, cbKind(w) == 1 ? W0 : cbKind(w) == 2 ? W0 - 17 - 8 : W0 - 16, s->bh};
+    // The gap of 8 pixels shows the background of the dialog (WM_CTLCOLOR, 4 is "dialog").
     if (cbKind(w) == 2) {
         u16 q = ctlColor(w, h, 4);
         d = dcOf(h);
@@ -2422,6 +2816,8 @@ static void cbPaint(Wnd *w, ComboSt *s, u16 h) {
     if (!b.empty()) {
         frame(d, b, sysColor(6));
         bevel(d, {b.l + 1, b.t + 1, b.r - 1, b.b - 1}, s->down);
+        // The arrow. A black and white picture takes the text and background colors of the DC; 0x8800c6
+        // (SRCAND) leaves the button face around it.
         if (Surf *p = oem(32738)) {
             int x = (b.l + b.r - p->w) / 2 + s->down, y = (b.t + b.b - p->h) / 2 + s->down;
             u32 T = d->text, K = d->bk;
@@ -2434,11 +2830,13 @@ static void cbPaint(Wnd *w, ComboSt *s, u16 h) {
             d->bk = K;
         }
     }
+    // Without an edit control the selected item is drawn here, highlighted while the box has the focus.
     if (cbKind(w) == 3) {
         ListSt *l = st<ListSt>(s->lb);
         int i = l->cur;
         Rc r{1, 1, t.r - 1, s->bh - 1};
         bool hi = s->foc && !s->open;
+        // Owner-draw: the program draws it, as item i of the combo box. 0x11: selected, with focus.
         if (lbOd(s->lb)) {
             fillRect(d, r, sysColor(5));
             if (i >= 0) {
@@ -2484,6 +2882,8 @@ static void cbDraw(Wnd *w, ComboSt *s) {
     releaseDC(h);
 }
 
+// Places the parts. The height a program gives to a drop-down box is that of the box with its list open: keep
+// it as dropH and shrink the window to the box.
 static void cbLayout(Wnd *w, ComboSt *s) {
     u16 h = getDC(w);
     if (s->font) selectObj(h, s->font);
@@ -2503,15 +2903,19 @@ static void cbLayout(Wnd *w, ComboSt *s) {
         setPos(s->lb, 0, Rc{8, s->bh - 1, W0, std::max(s->bh, w->wr.h())}.off(w->cr.l, w->cr.t), 0x14);
 }
 
+// Shows the selected item in the edit control or the box.
 static void cbText(Wnd *w, ComboSt *s) {
     ListSt *l = st<ListSt>(s->lb);
     if (s->ed && l->cur >= 0 && l->cur < (int)l->it.size()) {
+        // While we set the text the edit has the id 0xfffe. WM_COMMAND below ignores its notifications then,
+        // so the program does not take this for typing.
         auto kp = s->ed->st;
         ((EditSt *)kp.get())->mod = false;
         int id = s->ed->id;
         s->ed->id = 0xfffe;
         setText(s->ed, l->it[l->cur].t);
         s->ed->id = id;
+        // EM_SETSEL: select all.
         if (focus == s->ed) sendMsg(s->ed, WM_USER + 1, 0, 0x7fff0000);
     } else if (s->ed && l->cur < 0) {
         int id = s->ed->id;
@@ -2522,6 +2926,7 @@ static void cbText(Wnd *w, ComboSt *s) {
         cbDraw(w, s);
 }
 
+// Opens or closes the list. keepSel = false: go back to the selection from before it was opened.
 static void cbOpen(Wnd *w, ComboSt *s, bool on, bool keepSel = true) {
     if (cbKind(w) == 1 || on == s->open) return;
     u16 h = w->h;
@@ -2529,8 +2934,11 @@ static void cbOpen(Wnd *w, ComboSt *s, bool on, bool keepSel = true) {
     if (on) {
         s->open = true;
         s->saved = l->cur;
+        // CBN_DROPDOWN. Many programs fill the list only now, so count the items after it.
         tell(w, 7);
         if (!W(h)) return;
+        // hh: the height the program has asked for. fit: as many whole items as there are, but not more than
+        // hh.
         int rows = std::max(1, (int)l->it.size()), hh = std::max(s->dropH ? s->dropH - 2 : 100, l->ih),
             fit = 0;
         if (s->lb->style & 0x20) {
@@ -2541,15 +2949,19 @@ static void cbOpen(Wnd *w, ComboSt *s, bool on, bool keepSel = true) {
         }
         int x = w->wr.l + (cbKind(w) == 2 ? 8 : 0), y = w->wr.t + s->bh - 1;
         Rc r{x, y, w->wr.r, y + fit + 2};
+        // No room below: open above the box.
         if (r.b > scrH) r = r.off(0, w->wr.t - fit - 1 - y);
+        // Make the selected item visible before the list is.
         if (l->cur >= 0) {
             int v = std::max(1, fit / l->ih);
             if (l->cur < l->top || l->cur >= l->top + v)
                 l->top = std::max(0, std::min(l->cur, (int)l->it.size() - v));
         }
+        // 8 is WS_EX_TOPMOST. 0x50: show it, but do not activate it.
         s->lb->ex |= 8;
         setPos(s->lb, 0, r, 0x50);
         lbBar(s->lb, l);
+        // All clicks go to the list until it closes.
         capture = s->lb;
         l->drag = false;
         cbDraw(w, s);
@@ -2577,24 +2989,29 @@ PROC(ComboWndProc) {
     u16 m = a[1], h = w->h;
     u32 wp = a[2], lp = a[3];
     int k = cbKind(w);
+    // chosen(): the user has picked an item. h: our handle, to check that the box still exists.
     auto chosen = [&] {
         cbText(w, s);
         tell(w, 9);
         if (W(h)) tell(w, 1);
     };
+    // Messages that arrive before WM_CREATE has made the list.
     if (!s->lb && m != WM_CREATE && m != WM_NCCREATE && m != WM_NCCALCSIZE && m != WM_NCDESTROY)
         return m == WM_WINDOWPOSCHANGED || m == WM_SIZE ? 0 : defWindow(w, m, wp, lp);
     switch (m) {
+    // The program's scroll bar and border are meant for the list. The mark "V" remembers the scroll bar.
     case WM_NCCREATE:
         w->style &= ~(WsBorder);
         if (w->style & WsV) w->props["V"] = 1;
         w->style &= ~(WsV | WsH);
         return 1;
     case WM_CREATE: {
+        // st0: the style as given. Kind 0 is treated as 1. ls: the same wishes as LBS_ styles.
         u32 st0 = w->style;
         if (k == 0) w->style |= 1, k = 1;
         u32 ls = WsBorder | 1 | (st0 & 0x100 ? 2 : 0) | (st0 & 0x30) | (st0 & 0x200 ? 0x40 : 0) |
                  (w->props.count("V") ? WsV : 0) | (st0 & 0x400 ? 0x100 : 0);
+        // 1000 and 1001 are the ids of the list and the edit. The last parameter tells the list who we are.
         if (k == 1)
             s->lb = createWindow(
                 "ComboLBox", "", ls | WsChild | WsVisible, 0, 0, 0, 10, 10, w, 1000, w->inst, w->h);
@@ -2607,6 +3024,7 @@ PROC(ComboWndProc) {
                 1001, w->inst, 0);
             w->text.clear();
         }
+        // Owner-draw: ask for the height of an item. The number 0xffff stands for the item in the box itself.
         if (st0 & 0x30) {
             Stack q(14);
             w16(q.p, 3);
@@ -2620,6 +3038,7 @@ PROC(ComboWndProc) {
         cbLayout(w, s);
         return 0;
     }
+    // A list of kind 1 is a child and goes with us.
     case WM_DESTROY:
         if (k != 1 && s->lb && W(s->lb->h) == s->lb) destroyWindow(s->lb);
         return 0;
@@ -2652,6 +3071,7 @@ PROC(ComboWndProc) {
         endPaint(w, dc);
         return 0;
     }
+    // Quietly, see cbText().
     case WM_SETTEXT:
         if (s->ed) {
             int id = s->ed->id;
@@ -2661,6 +3081,7 @@ PROC(ComboWndProc) {
             return r;
         }
         return -1;
+    // Without an edit control the text is that of the selected item.
     case WM_GETTEXT:
     case WM_GETTEXTLENGTH:
         if (s->ed) return sendMsg(s->ed, m, wp, lp);
@@ -2670,6 +3091,7 @@ PROC(ComboWndProc) {
             if (m == WM_GETTEXT) pstr(lp, t, wp);
             return t.size();
         }
+    // The edit control gets the focus instead of us and reports it by WM_COMMAND.
     case WM_SETFOCUS:
         if (s->ed) {
             setFocus(s->ed);
@@ -2689,6 +3111,7 @@ PROC(ComboWndProc) {
             }
         }
         return 0;
+    // Kind 3 opens at a click anywhere, the others only at the button.
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
         int x = (s16)LO(lp), y = (s16)HI(lp);
@@ -2703,6 +3126,8 @@ PROC(ComboWndProc) {
         }
         return 0;
     }
+    // Kind 3, where the box itself has the focus. Keys typed in the edit control go to that control.
+    // 0x28 down arrow, 0x73 F4, 13 Enter, 27 Escape.
     case WM_KEYDOWN: {
         if (s->ext && !s->open && k != 1 && (wp == 0x28 || wp == 0x73)) {
             if (wp == 0x28) cbOpen(w, s, true);
@@ -2720,6 +3145,7 @@ PROC(ComboWndProc) {
         int o = l->cur;
         u16 id = s->lb->style;
         (void)id;
+        // 0x21 to 0x28: Page Up, Page Down, End, Home, arrows.
         if ((wp >= 0x21 && wp <= 0x28)) {
             l->foc = false;
             int n = l->it.size(), i = o;
@@ -2752,12 +3178,14 @@ PROC(ComboWndProc) {
         }
         return 0;
     }
+    // Alt with the up or down arrow.
     case WM_SYSKEYDOWN:
         if (wp == 0x28 || wp == 0x26) {
             cbOpen(w, s, !s->open);
             return 0;
         }
         break;
+    // The notifications of our edit control, passed on as those of a combo box.
     case WM_COMMAND:
         if (s->ed && LO(lp) == s->ed->h && wp != 0xfffe) {
             int c0 = HI(lp);
@@ -2774,6 +3202,7 @@ PROC(ComboWndProc) {
                 tell(w, 6);
         }
         return 0;
+    // From the list, see lbTell(): 1 chosen, 2 double click, 3 clicked elsewhere.
     case WM_USER + 100:
         if (wp == 1) {
             if (k != 1) {
@@ -2795,9 +3224,15 @@ PROC(ComboWndProc) {
     case WM_COPY:
     case WM_PASTE:
     case WM_CLEAR: return s->ed ? sendMsg(s->ed, m, wp, lp) : 0;
+    // From here the messages of the combo box (CB_). Most go to the edit or the list as their own message for
+    // the same.
+    // GETEDITSEL
     case WM_USER: return s->ed ? sendMsg(s->ed, WM_USER) : -1;
+    // LIMITTEXT
     case WM_USER + 1: return s->ed ? sendMsg(s->ed, WM_USER + 21, wp) : 0;
+    // SETEDITSEL
     case WM_USER + 2: return s->ed ? sendMsg(s->ed, WM_USER + 1, 0, lp) : -1;
+    // ADDSTRING, DELETESTRING, DIR, GETCOUNT, GETCURSEL, GETLBTEXT, GETLBTEXTLEN, INSERTSTRING
     case WM_USER + 3: return sendMsg(s->lb, WM_USER + 1, 0, lp);
     case WM_USER + 4: return sendMsg(s->lb, WM_USER + 3, wp, lp);
     case WM_USER + 5: return sendMsg(s->lb, WM_USER + 14, wp, lp);
@@ -2806,6 +3241,7 @@ PROC(ComboWndProc) {
     case WM_USER + 8: return sendMsg(s->lb, WM_USER + 10, wp, lp);
     case WM_USER + 9: return sendMsg(s->lb, WM_USER + 11, wp);
     case WM_USER + 10: return sendMsg(s->lb, WM_USER + 2, wp, lp);
+    // RESETCONTENT
     case WM_USER + 11:
         sendMsg(s->lb, WM_USER + 5);
         if (s->ed) {
@@ -2816,8 +3252,10 @@ PROC(ComboWndProc) {
         } else
             cbDraw(w, s);
         return 1;
+    // FINDSTRING, FINDSTRINGEXACT
     case WM_USER + 12: return sendMsg(s->lb, WM_USER + 16, wp, lp);
     case WM_USER + 24: return sendMsg(s->lb, WM_USER + 35, wp, lp);
+    // SELECTSTRING and SETCURSEL also change the text of the box. The program gets no notification.
     case WM_USER + 13: {
         u32 r = sendMsg(s->lb, WM_USER + 13, wp, lp);
         if ((s16)LO(r) >= 0) cbText(w, s);
@@ -2828,6 +3266,7 @@ PROC(ComboWndProc) {
         cbText(w, s);
         return r;
     }
+    // SHOWDROPDOWN
     case WM_USER + 15:
         if (!wp && (s->open || k == 1)) {
             tell(w, 10);
@@ -2835,11 +3274,14 @@ PROC(ComboWndProc) {
         }
         cbOpen(w, s, wp);
         return 1;
+    // GETITEMDATA, SETITEMDATA
     case WM_USER + 16: return sendMsg(s->lb, WM_USER + 26, wp);
     case WM_USER + 17: return sendMsg(s->lb, WM_USER + 27, wp, lp);
+    // GETDROPPEDCONTROLRECT: the box together with its open list, on the screen.
     case WM_USER + 18:
         putRc(lp, k == 1 ? w->wr : Rc{w->wr.l, w->wr.t, w->wr.r, w->wr.t + s->bh + s->dropH});
         return 1;
+    // SETITEMHEIGHT and GETITEMHEIGHT. Item -1 is the box itself.
     case WM_USER + 19:
         if (wp == 0xffff) {
             s->ih = LO(lp);
@@ -2848,16 +3290,21 @@ PROC(ComboWndProc) {
             sendMsg(s->lb, WM_USER + 33, wp, lp);
         return 0;
     case WM_USER + 20: return wp == 0xffff ? s->bh - 8 : sendMsg(s->lb, WM_USER + 34, wp);
+    // SETEXTENDEDUI, GETEXTENDEDUI
     case WM_USER + 21:
         if (k == 1) return -1;
         s->ext = wp;
         return 0;
     case WM_USER + 22: return s->ext;
+    // GETDROPPEDSTATE
     case WM_USER + 23: return s->open || k == 1;
     }
     return defWindow(w, m, wp, lp);
 }
 
+// Fills list box a[2] with the files and folders that match a[1], writes the folder into the static text a[3]
+// and makes it the current folder. a[4]: which files, see lbDir(). On return a[1] holds only the pattern,
+// such as "*.*".
 API(USER, DlgDirList, "wpwww") {
     Wnd *d = W(a[0]);
     if (!d) return 0;
@@ -2866,6 +3313,7 @@ API(USER, DlgDirList, "wpwww") {
     string h;
     size_t k = f.rfind('\\');
     string pat = f.substr(k + 1);
+    // The path of a folder alone means everything in it.
     if (pat.find_first_of("*?") == string::npos) {
         struct stat q;
         if (hostPath(f, h) && !stat(h.c_str(), &q) && S_ISDIR(q.st_mode)) {
@@ -2874,12 +3322,14 @@ API(USER, DlgDirList, "wpwww") {
             pat = "*.*";
         }
     }
+    // "C:" needs its backslash to mean the root folder.
     string dir = f.substr(0, k);
     if (!hostPath(dir + (dir.size() < 3 ? "\\" : ""), h)) return 0;
     extern bool dosChdir(const string &);
     dosChdir(dir.size() < 3 ? dir + "\\" : dir);
     for (Wnd *c0 : d->kids) {
         if (a[2] && c0->id == a[2]) {
+            // LB_RESETCONTENT, then LB_DIR.
             sendMsg(c0, WM_USER + 5);
             Stack q(pat.size() + 1);
             pstr(q.p, pat);
@@ -2896,6 +3346,8 @@ API(USER, DlgDirList, "wpwww") {
     return 1;
 }
 
+// Reads the selection of such a list box: "[-c-]" becomes "c:" and "[windows]" becomes "windows\" with the
+// answer 1. A file gives 0, and a name without extension gets a point at the end.
 API(USER, DlgDirSelect, "wpw") {
     Wnd *d = W(a[0]);
     if (!d) return 0;
@@ -2920,6 +3372,23 @@ API(USER, DlgDirSelect, "wpw") {
 }
 
 // ---- MDI
+//
+// The multiple document interface: a frame window (the program's main window), in it the client window of
+// class MDICLIENT, and in that the document windows, called children or `k` here. `c0` is the client window
+// everywhere. The frame and the children belong to the program, which passes their messages on to
+// DefFrameProc and DefMDIChildProc.
+//
+// While a child is maximized its caption is gone: the frame's title becomes "Program - [Document]", and the
+// menu bar gets the child's system menu at the left and a restore button at the right (mdiBar).
+
+// winMenu   the "Window" menu of the program, which gets the list of the children
+// first     id of the first child; the others get the next free numbers, which are also the ids of the menu
+//           items
+// count     how many children were ever made, for their positions
+// act       the active child
+// maxi      the child shown in the frame's title, so the maximized one
+// listed    how many items at the end of winMenu are ours
+// title     the frame's title without the child
 struct MdiSt : State {
     u16 winMenu = 0;
     int first = 0, count = 0;
@@ -2937,6 +3406,8 @@ static MdiSt *mdi(Wnd *c0) {
     return st<MdiSt>(c0);
 }
 
+// Makes the list of children at the end of the "Window" menu again: a line, up to nine windows "&1 Name" with
+// a check mark at the active one, and "More Windows..." if there are more.
 static void mdiMenu(Wnd *c0, MdiSt *s) {
     Menu *m = M(s->winMenu);
     if (!m) return;
@@ -2951,6 +3422,7 @@ static void mdiMenu(Wnd *c0, MdiSt *s) {
     std::sort(v.begin(), v.end(), [](Wnd *x, Wnd *y) { return x->id < y->id; });
     if (v.empty()) return;
     Item sp;
+    // MF_SEPARATOR, and below 8 is MF_CHECKED.
     sp.flags = 0x800;
     m->it.push_back(sp);
     s->listed++;
@@ -2973,11 +3445,15 @@ static void mdiMenu(Wnd *c0, MdiSt *s) {
     }
 }
 
+// Brings the frame's menu bar and title in line with the active child: maximized or not.
 static void mdiBar(Wnd *c0, MdiSt *s) {
     Wnd *f = mdiFrame(c0);
     Menu *m = M(f->menu);
     Wnd *mx = s->act && (s->act->style & WsMax) ? s->act : nullptr;
     if (m) {
+        // Remove our two items, then add them again if needed. They are bitmap items (4) with the invented
+        // bitmap numbers 0xfff0, system menu, and 0xfff1, restore button, which menu.cpp draws. 0xf120 is
+        // SC_RESTORE.
         for (size_t i = m->it.size(); i--;)
             if ((m->it[i].flags & 4) && m->it[i].bmp >= 0xfff0) m->it.erase(m->it.begin() + i);
         if (mx) {
@@ -2992,6 +3468,7 @@ static void mdiBar(Wnd *c0, MdiSt *s) {
             m->it.push_back(b);
         }
     }
+    // Note the plain title only while no child is part of it.
     if (s->title.empty() || (!mx && !s->maxi)) s->title = f->text;
     if (mx) {
         if (!s->maxi) s->title = f->text;
@@ -2999,6 +3476,7 @@ static void mdiBar(Wnd *c0, MdiSt *s) {
     } else
         f->text = s->title;
     s->maxi = mx;
+    // The bar may need another number of rows now.
     if (m) {
         Rc c1 = clientOf(f, f->wr);
         if (!(c1 == f->cr)) frameChanged(f);
@@ -3006,10 +3484,13 @@ static void mdiBar(Wnd *c0, MdiSt *s) {
     ncPaint(f);
 }
 
+// Scroll bars of the client window: they appear when a child sticks out. Only if the program created the
+// client window with scroll bars (the mark "SB"). `busy`: frameChanged below leads back here.
 static void mdiScroll(Wnd *c0) {
     static bool busy;
     if (busy || c0->dead || c0->iconic() || !c0->props.count("SB")) return;
     busy = true;
+    // b: the rectangle around all visible children, in client coordinates.
     Rc b{0, 0, 0, 0};
     bool any = false, mx = false;
     for (Wnd *k : c0->kids)
@@ -3022,11 +3503,14 @@ static void mdiScroll(Wnd *c0) {
                 b = {std::min(b.l, r.l), std::min(b.t, r.t), std::max(b.r, r.r), std::max(b.b, r.b)};
             any = true;
         }
+    // W0, H0: the client area without scroll bars. One bar takes 16 pixels, which can make the other one
+    // necessary.
     Rc full = clientOf(c0, c0->wr);
     int W0 = full.w() + (c0->style & WsV ? 16 : 0), H0 = full.h() + (c0->style & WsH ? 16 : 0);
     bool h = any && !mx && (b.l < 0 || b.r > W0), v = any && !mx && (b.t < 0 || b.b > H0 - (h ? 16 : 0));
     if (v && !h) h = b.r > W0 - 16;
     u32 st0 = c0->style, n = (st0 & ~(WsV | WsH)) | (h ? WsH : 0) | (v ? WsV : 0);
+    // The position is how far the children stick out at the left or top.
     auto set = [&](Scr &s, int lo, int hi, int size) {
         s.min = 0;
         s.pos = std::max(0, -lo);
@@ -3044,6 +3528,7 @@ static void mdiScroll(Wnd *c0) {
     busy = false;
 }
 
+// Handles a scroll message of the client window by moving all children. 24 pixels are a "line".
 static void mdiShift(Wnd *c0, bool v, int code, int pos) {
     Scr &s = c0->sb[v];
     int page = v ? c0->cr.h() : c0->cr.w(), p = s.pos;
@@ -3062,6 +3547,7 @@ static void mdiShift(Wnd *c0, bool v, int code, int pos) {
     mdiScroll(c0);
 }
 
+// Makes child k the active one, or none (k = nullptr).
 static void mdiActivate(Wnd *c0, MdiSt *s, Wnd *k) {
     if (k == s->act) return;
     Wnd *o = s->act;
@@ -3069,15 +3555,20 @@ static void mdiActivate(Wnd *c0, MdiSt *s, Wnd *k) {
     if (k && !k->enabled()) return;
     s->act = k;
     Wnd *f = mdiFrame(c0);
+    // Tell the old child first. WM_MDIACTIVATE: wParam 0 for leaving and 1 for becoming active, lParam the
+    // new child in the low and the old one in the high word.
     if (o && !o->dead) {
         sendMsg(o, WM_NCACTIVATE, 0);
         sendMsg(o, WM_MDIACTIVATE, 0, (u32)o->h << 16 | (k ? k->h : 0));
+        // If the old child was maximized, the new one is maximized in its place. 9 is SW_RESTORE, 3
+        // SW_SHOWMAXIMIZED.
         if (mx && k && (k->style & WsMaxBox || true)) {
             showWindow(o, 9);
             setPos(o, 0, o->wr, 0x17);
         }
     }
     if (k && !k->dead) {
+        // 0x13: only the order changes, k comes to the front.
         setPos(k, 0, k->wr, 0x13);
         if (mx && !k->iconic()) showWindow(k, 3);
         if (f == active || true) sendMsg(k, WM_NCACTIVATE, f == active);
@@ -3093,6 +3584,7 @@ static void mdiActivate(Wnd *c0, MdiSt *s, Wnd *k) {
     mdiBar(c0, s);
 }
 
+// Arranges the children that are not icons. how: 0 tile in columns, 1 tile in rows, 2 cascade.
 static void mdiTile(Wnd *c0, int how) {
     vector<Wnd *> v;
     for (Wnd *k : c0->kids) {
@@ -3102,10 +3594,12 @@ static void mdiTile(Wnd *c0, int how) {
     }
     int n = v.size();
     if (!n) return;
+    // Leave room at the bottom if there are icons.
     int ic = 0;
     for (Wnd *k : c0->kids)
         if (k->vis() && k->iconic()) ic = 66;
     int W0 = c0->cr.w(), H0 = std::max(50, c0->cr.h() - ic);
+    // Cascade from back to front, 24 pixels further each time and back at the corner after six.
     if (how == 2) {
         std::reverse(v.begin(), v.end());
         int step = 24, i = 0;
@@ -3115,6 +3609,8 @@ static void mdiTile(Wnd *c0, int how) {
         }
         return;
     }
+    // cols: the largest number whose square is not more than n. If the windows do not divide evenly the last
+    // columns or rows get one more.
     int cols = 1;
     while (cols * cols <= n) cols++;
     cols--;
@@ -3148,6 +3644,7 @@ PROC(MDIClientWndProc) {
     auto keep = w->st;
     u32 wp = a[2], lp = a[3];
     switch (a[1]) {
+    // CLIENTCREATESTRUCT: the "Window" menu and the id of the first child.
     case WM_CREATE: {
         FP p = r32(lp);
         if (HI(p)) {
@@ -3155,6 +3652,7 @@ PROC(MDIClientWndProc) {
             s->first = r16(p + 2);
         }
         w->style |= WsClipKids;
+        // See mdiScroll(): the bars are not there until they are needed.
         if (w->style & (WsV | WsH)) {
             w->props["SB"] = 1;
             w->style &= ~(WsV | WsH);
@@ -3164,18 +3662,21 @@ PROC(MDIClientWndProc) {
     }
     case WM_HSCROLL:
     case WM_VSCROLL: mdiShift(w, a[1] == WM_VSCROLL, wp, (s16)LO(lp)); return 0;
+    // MDICREATESTRUCT: class 0, title 4, instance 8, x 10, y 12, width 14, height 16, style 18, parameter 22.
     case WM_MDICREATE: {
         FP p = lp;
         string cls = HI(r32(p)) ? gstr(r32(p)) : atomName(0, LO(r32(p))),
                t = HI(r32(p + 4)) ? gstr(r32(p + 4)) : "";
         int x = (s16)r16(p + 10), y = (s16)r16(p + 12), cx = (s16)r16(p + 14), cy = (s16)r16(p + 16);
         u32 st0 = r32(p + 18);
+        // -32768 is CW_USEDEFAULT: cascaded, three quarters of the client window.
         int o = s->count % 6 * 24;
         if (x == -32768) {
             x = y = o;
         }
         if (cx == -32768 || !cx) cx = std::max(100, w->cr.w() * 3 / 4);
         if (cy == -32768 || !cy) cy = std::max(60, w->cr.h() * 3 / 4);
+        // The lowest free id.
         int id = s->first;
         for (bool again = true; again;) {
             again = false;
@@ -3186,6 +3687,8 @@ PROC(MDIClientWndProc) {
                 }
         }
         s->count++;
+        // Create it in its normal size, and minimize or maximize it when it exists. A child that is created
+        // while the active one is maximized is maximized as well.
         u32 big = st0 & (WsMin | WsMax);
         bool mx = s->act && (s->act->style & WsMax);
         Wnd *k = createWindow(cls, t,
@@ -3212,6 +3715,7 @@ PROC(MDIClientWndProc) {
     case WM_MDIDESTROY: {
         Wnd *k = W(wp);
         if (!k) return 0;
+        // Activate the next one first, maximized if this one was.
         if (s->act == k) {
             Wnd *n = nullptr;
             for (Wnd *q : w->kids)
@@ -3238,6 +3742,7 @@ PROC(MDIClientWndProc) {
     case WM_MDIACTIVATE:
         if (Wnd *k = W(wp)) mdiActivate(w, s, k);
         return 0;
+    // The handle, and 1 in the high word if it is maximized.
     case WM_MDIGETACTIVE: return s->act ? s->act->h | (u32)(s->act->style & WsMax ? 1 : 0) << 16 : 0;
     case WM_MDIMAXIMIZE:
         if (Wnd *k = W(wp)) showWindow(k, 3);
@@ -3245,6 +3750,7 @@ PROC(MDIClientWndProc) {
     case WM_MDIRESTORE:
         if (Wnd *k = W(wp)) showWindow(k, 9);
         return 0;
+    // The next child is the one at the back, the previous one (lParam 1) the first behind the active one.
     case WM_MDINEXT: {
         if (w->kids.size() < 2) return 0;
         Wnd *n = nullptr;
@@ -3272,6 +3778,8 @@ PROC(MDIClientWndProc) {
         callProc(thunkOf("USER", "ArrangeIconicWindows"), {w->h}, cur->inst);
         return 0;
     }
+    // Changes the frame's menu (low word) and the "Window" menu (high word); wParam 1 only refreshes. Our own
+    // items are taken out of the old menus first. Returns the old menu of the frame.
     case WM_MDISETMENU: {
         Wnd *f = mdiFrame(w);
         u16 o = f->menu;
@@ -3296,6 +3804,7 @@ PROC(MDIClientWndProc) {
     case WM_SETFOCUS:
         if (s->act && !s->act->dead && !s->act->iconic()) setFocus(s->act);
         return 0;
+    // Keep a maximized child filling the client area: frame (4) and caption (19) lie outside it.
     case WM_SIZE:
         if (s->act && (s->act->style & WsMax)) {
             int f = 4;
@@ -3308,6 +3817,7 @@ PROC(MDIClientWndProc) {
     return defWindow(w, a[1], a[2], a[3]);
 }
 
+// Default handling for the frame window. a[1] is the client window.
 API(USER, DefFrameProc, "wwwwl") {
     Wnd *w = W(a[0]), *k = W(a[1]);
     if (!w) return 0;
@@ -3316,6 +3826,7 @@ API(USER, DefFrameProc, "wwwwl") {
         MdiSt *s = mdi(k);
         switch (a[2]) {
         case WM_COMMAND:
+            // The list in the "Window" menu: the id of the item is the id of the child.
             if ((int)wp >= s->first && s->first && (int)wp < s->first + 9 + 200) {
                 for (Wnd *q : k->kids)
                     if (q->id == wp) {
@@ -3324,6 +3835,8 @@ API(USER, DefFrameProc, "wwwwl") {
                         return 0;
                     }
             }
+            // System commands from the menu bar of the frame are for the maximized child whose items they
+            // are.
             if (wp == 0xf120 || wp == 0xf060 || wp == 0xf040 || (wp >= 0xf000 && wp < 0xf200))
                 if (s->act && (s->act->style & WsMax)) {
                     sendMsg(s->act, WM_SYSCOMMAND, wp, lp);
@@ -3333,7 +3846,9 @@ API(USER, DefFrameProc, "wwwwl") {
         case WM_NCACTIVATE:
             if (s->act && !s->act->dead) sendMsg(s->act, WM_NCACTIVATE, wp);
             break;
+        // The keyboard goes to the client window, which passes it on to the active child.
         case WM_SETFOCUS: setFocus(k); return 0;
+        // The program sets the title without the child's name.
         case WM_SETTEXT: {
             s->title = gstr(lp);
             w->text = s->title;
@@ -3341,6 +3856,7 @@ API(USER, DefFrameProc, "wwwwl") {
             ncPaint(w);
             return 1;
         }
+        // 1: minimized. Otherwise the client window fills the frame.
         case WM_SIZE:
             if (wp != 1) setPos(k, 0, w->cr, 0x14);
             return 0;
@@ -3350,6 +3866,7 @@ API(USER, DefFrameProc, "wwwwl") {
     return defWindow(w, a[2], wp, lp);
 }
 
+// Default handling for the document windows.
 API(USER, DefMDIChildProc, "wwwl") {
     Wnd *w = W(a[0]);
     if (!w) return 0;
@@ -3374,6 +3891,7 @@ API(USER, DefMDIChildProc, "wwwl") {
             if (w == s->maxi) mdiBar(c0, s);
             return r;
         }
+        // 2: maximized. Update the frame if this child has just been maximized or is no longer.
         case WM_SIZE:
             if (s->act == w && !w->dead) {
                 bool mx = wp == 2;
@@ -3382,6 +3900,8 @@ API(USER, DefMDIChildProc, "wwwl") {
             mdiScroll(c0);
             return 0;
         case WM_MOVE: mdiScroll(c0); return 0;
+        // 0xf040 next window, 0xf050 previous window. 0xf010 move: not while maximized. 0xf020 minimize: the
+        // next child that is not an icon becomes active.
         case WM_SYSCOMMAND:
             if ((wp & 0xfff0) == 0xf040 || (wp & 0xfff0) == 0xf050) {
                 sendMsg(c0, WM_MDINEXT, w->h, (wp & 0xfff0) == 0xf050);
@@ -3404,6 +3924,9 @@ API(USER, DefMDIChildProc, "wwwl") {
                 return 0;
             }
             break;
+        // MINMAXINFO: size and position when maximized, and the largest size by dragging (offset 16). The
+        // frame and the caption lie outside the client window, so only the client area of the child is
+        // visible.
         case WM_GETMINMAXINFO: {
             int f = 4;
             w16(lp + 4, c0->cr.w() + 2 * f);
@@ -3420,6 +3943,9 @@ API(USER, DefMDIChildProc, "wwwl") {
     return defWindow(w, a[1], a[2], a[3]);
 }
 
+// The keys of MDI programs, called for each message from the message loop: Ctrl+F4 closes the active child,
+// Ctrl+F6 or Ctrl+Tab goes to the next one, with Shift to the previous. Returns 1 if the message was one of
+// these.
 API(USER, TranslateMDISysAccel, "wp") {
     Wnd *k = W(a[0]);
     if (!k) return 0;
@@ -3455,6 +3981,7 @@ API(USER, ScrollChildren, "wwwl") {
     return 0;
 }
 
+// DlgDirList for a combo box. It fills the list, and leaves the current folder and the pattern as they are.
 static u32 dirCombo(Args &a) {
     Wnd *d = W(a[0]);
     if (!d) return 0;
@@ -3481,6 +4008,7 @@ API(USER, DlgDirListComboBox, "wpwww") {
     return dirCombo(a);
 }
 
+// DlgDirSelect for a combo box. A name without extension stays as it is.
 API(USER, DlgDirSelectComboBox, "wpw") {
     Wnd *d = W(a[0]);
     if (!d) return 0;
