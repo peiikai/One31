@@ -56,6 +56,9 @@ For those, a PC emulator is the better tool.
 
 ## Start
 
+Download the app from [Releases](https://github.com/peiikai/One31/releases/latest) and unzip it. It needs macOS 14 or later on Apple silicon. Apple has not notarized it, so macOS blocks
+the first start: open it once, then go to **System Settings > Privacy & Security** and click **Open Anyway**. You can also [build it yourself](#build).
+
 1. Open One31.
 2. Add images of your Windows 3.1 or 3.11 setup disks (`.img`, `.ima` and the like), or the folder they are in. One31 tells you which disks are missing.
 3. Choose the core you prefer. You can change it later in Settings.
