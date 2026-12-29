@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1006 528" width="1006" height="528" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Layers of a PC emulator, a virtual machine and the two modes of One31">
+<rect width="1006" height="528" rx="12" fill="#ffffff" stroke="#d0d3da"/>
+<text x="137" y="38" font-size="15" fill="#1c2430" text-anchor="middle" font-weight="600">PC emulator</text>
+<text x="137" y="60" font-size="12" fill="#5b6472" text-anchor="middle">A whole PC, in software</text>
+<rect x="24" y="86" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="137" y="110" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Windows programs</text>
+<text x="137" y="127" font-size="11.5" fill="#1c2430" text-anchor="middle">Program Manager, Word, Minesweeper</text>
+<rect x="24" y="146" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="137" y="178.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">KERNEL, USER, GDI</text>
+<rect x="24" y="206" width="226" height="44" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="137" y="232.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">WIN386, VxDs, drivers</text>
+<rect x="24" y="254" width="226" height="40" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="137" y="278.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">MS-DOS</text>
+<rect x="24" y="298" width="226" height="40" rx="5" fill="#fbdcc4" stroke="#c56a24"/>
+<text x="137" y="322.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">BIOS</text>
+<rect x="24" y="342" width="226" height="76" rx="5" fill="#fbdcc4" stroke="#c56a24"/>
+<text x="137" y="367.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Emulated PC</text>
+<text x="137" y="384.5" font-size="11.5" fill="#1c2430" text-anchor="middle">processor, VGA, disk,</text>
+<text x="137" y="401.5" font-size="11.5" fill="#1c2430" text-anchor="middle">timers, sound card</text>
+<rect x="24" y="422" width="226" height="40" rx="5" fill="#e3e4e8" stroke="#7d828c"/>
+<text x="137" y="446.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">macOS</text>
+<text x="381" y="38" font-size="15" fill="#1c2430" text-anchor="middle" font-weight="600">Virtual machine</text>
+<text x="381" y="60" font-size="12" fill="#5b6472" text-anchor="middle">A PC on the real processor</text>
+<rect x="268" y="86" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="381" y="110" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Windows programs</text>
+<text x="381" y="127" font-size="11.5" fill="#1c2430" text-anchor="middle">Program Manager, Word, Minesweeper</text>
+<rect x="268" y="146" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="381" y="178.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">KERNEL, USER, GDI</text>
+<rect x="268" y="206" width="226" height="44" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="381" y="232.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">WIN386, VxDs, drivers</text>
+<rect x="268" y="254" width="226" height="40" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="381" y="278.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">MS-DOS</text>
+<rect x="268" y="298" width="226" height="40" rx="5" fill="#fbdcc4" stroke="#c56a24"/>
+<text x="381" y="322.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">BIOS</text>
+<rect x="268" y="342" width="111" height="76" rx="5" fill="#fbdcc4" stroke="#c56a24"/>
+<text x="323.5" y="384.5" font-size="13" fill="#1c2430" text-anchor="middle">Virtual devices</text>
+<rect x="383" y="342" width="111" height="76" rx="5" fill="#fbdcc4" stroke="#c56a24"/>
+<text x="438.5" y="367.5" font-size="13" fill="#1c2430" text-anchor="middle">Guest code runs</text>
+<text x="438.5" y="384.5" font-size="13" fill="#1c2430" text-anchor="middle">directly: needs</text>
+<text x="438.5" y="401.5" font-size="13" fill="#1c2430" text-anchor="middle">an x86 host</text>
+<rect x="268" y="422" width="226" height="40" rx="5" fill="#e3e4e8" stroke="#7d828c"/>
+<text x="381" y="446.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Host system</text>
+<text x="625" y="38" font-size="15" fill="#1c2430" text-anchor="middle" font-weight="600">One31: Original Windows Core</text>
+<text x="625" y="60" font-size="12" fill="#5b6472" text-anchor="middle">No PC, no DOS</text>
+<rect x="512" y="86" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="625" y="110" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Windows programs</text>
+<text x="625" y="127" font-size="11.5" fill="#1c2430" text-anchor="middle">Program Manager, Word, Minesweeper</text>
+<rect x="512" y="146" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="625" y="178.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">KERNEL, USER, GDI</text>
+<rect x="512" y="206" width="226" height="44" rx="5" fill="#cdeccf" stroke="#2f8a43"/>
+<text x="625" y="232.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">One31’s 16-bit drivers</text>
+<rect x="512" y="254" width="111" height="164" rx="5" fill="#cdeccf" stroke="#2f8a43"/>
+<text x="567.5" y="323.5" font-size="13" fill="#1c2430" text-anchor="middle">386 to</text>
+<text x="567.5" y="340.5" font-size="13" fill="#1c2430" text-anchor="middle">ARM64</text>
+<text x="567.5" y="357.5" font-size="13" fill="#1c2430" text-anchor="middle">translator</text>
+<rect x="627" y="254" width="111" height="164" rx="5" fill="#cdeccf" stroke="#2f8a43"/>
+<text x="682.5" y="306.5" font-size="13" fill="#1c2430" text-anchor="middle">DOS, DPMI,</text>
+<text x="682.5" y="323.5" font-size="13" fill="#1c2430" text-anchor="middle">386 Enhanced</text>
+<text x="682.5" y="340.5" font-size="13" fill="#1c2430" text-anchor="middle">Mode services,</text>
+<text x="682.5" y="357.5" font-size="13" fill="#1c2430" text-anchor="middle">display, input,</text>
+<text x="682.5" y="374.5" font-size="13" fill="#1c2430" text-anchor="middle">sound</text>
+<rect x="512" y="422" width="226" height="40" rx="5" fill="#e3e4e8" stroke="#7d828c"/>
+<text x="625" y="446.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">macOS</text>
+<text x="869" y="38" font-size="15" fill="#1c2430" text-anchor="middle" font-weight="600">One31: One31 Core</text>
+<text x="869" y="60" font-size="12" fill="#5b6472" text-anchor="middle">No PC, no DOS, native KERNEL</text>
+<rect x="756" y="86" width="226" height="56" rx="5" fill="#cfe0fb" stroke="#3b6fc4"/>
+<text x="869" y="110" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">Windows programs</text>
+<text x="869" y="127" font-size="11.5" fill="#1c2430" text-anchor="middle">Program Manager, Word, Minesweeper</text>
+<rect x="756" y="146" width="111" height="272" rx="5" fill="#cdeccf" stroke="#2f8a43"/>
+<text x="811.5" y="235.5" font-size="13" fill="#1c2430" text-anchor="middle">386 to</text>
+<text x="811.5" y="252.5" font-size="13" fill="#1c2430" text-anchor="middle">ARM64</text>
+<text x="811.5" y="269.5" font-size="13" fill="#1c2430" text-anchor="middle">translator</text>
+<text x="811.5" y="286.5" font-size="13" fill="#1c2430" text-anchor="middle"></text>
+<text x="811.5" y="303.5" font-size="13" fill="#1c2430" text-anchor="middle">for the</text>
+<text x="811.5" y="320.5" font-size="13" fill="#1c2430" text-anchor="middle">programs’</text>
+<text x="811.5" y="337.5" font-size="13" fill="#1c2430" text-anchor="middle">own code</text>
+<rect x="871" y="146" width="111" height="272" rx="5" fill="#cdeccf" stroke="#2f8a43"/>
+<text x="926.5" y="235.5" font-size="13" fill="#1c2430" text-anchor="middle">KERNEL,</text>
+<text x="926.5" y="252.5" font-size="13" fill="#1c2430" text-anchor="middle">USER, GDI</text>
+<text x="926.5" y="269.5" font-size="13" fill="#1c2430" text-anchor="middle"></text>
+<text x="926.5" y="286.5" font-size="13" fill="#1c2430" text-anchor="middle">native ARM64</text>
+<text x="926.5" y="303.5" font-size="13" fill="#1c2430" text-anchor="middle"></text>
+<text x="926.5" y="320.5" font-size="13" fill="#1c2430" text-anchor="middle">DOS, input,</text>
+<text x="926.5" y="337.5" font-size="13" fill="#1c2430" text-anchor="middle">sound</text>
+<rect x="756" y="422" width="226" height="40" rx="5" fill="#e3e4e8" stroke="#7d828c"/>
+<text x="869" y="446.5" font-size="13" fill="#1c2430" text-anchor="middle" font-weight="600">macOS</text>
+<rect x="24" y="486" width="16" height="16" rx="3" fill="#cfe0fb" stroke="#3b6fc4"/><text x="48" y="499" font-size="13" fill="#1c2430">Original software (Intel code)</text>
+<rect x="294" y="486" width="16" height="16" rx="3" fill="#fbdcc4" stroke="#c56a24"/><text x="318" y="499" font-size="13" fill="#1c2430">Imitated PC hardware</text>
+<rect x="494" y="486" width="16" height="16" rx="3" fill="#cdeccf" stroke="#2f8a43"/><text x="518" y="499" font-size="13" fill="#1c2430">One31</text>
+<rect x="589" y="486" width="16" height="16" rx="3" fill="#e3e4e8" stroke="#7d828c"/><text x="613" y="499" font-size="13" fill="#1c2430">Host system</text>
+</svg>

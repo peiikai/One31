@@ -1,0 +1,8 @@
+build/
+drive_c*/
+*.img
+*.ima
+*.log
+*.dSYM/
+__pycache__/
+.DS_Store

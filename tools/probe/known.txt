@@ -1,0 +1,209 @@
+835f67cfc0 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 0, 0l, io, 0)
+a1e8eb56ff colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 0, 0l, io, 0)
+0cb49bf7fa colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out144, io, 0)
+3aad267721 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out144, io, 0)
+9cc4f3f54a colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) 1 bit DIB
+9667c93030 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) 4 bit DIB
+1df91f0f39 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) 4 bit DIB band
+dae828ceaf colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) 4 bit DIB part
+67a98c5914 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) OS/2 DIB
+6561429afe colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) RLE4
+6cdcdb2b72 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) RLE8
+5c6a2b7aa8 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) hatch opaque
+ad91c6787a colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) hatch opaque
+08e18ad404 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) hatch transparent
+1d29fe2606 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) hatch transparent
+2309778c27 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 0, 12, out864, 40 bytes, 0) shrink 24
+7178749916 colour: GetDIBits(CreateCompatibleDC#1, CreateCompatibleBitmap#2, 3, 4, out144, io, 0)
+c86f53f525 colour: SetDIBitsToDevice(CreateCompatibleDC#1, 0, 0, 16, 8, 0, 0, 0, 8, 16 bytes, 104 bytes, 0)
+83b763283e colour: SetDIBitsToDevice(CreateCompatibleDC#1, 0, 0, 16, 8, 0, 0, 0, 8, 24 bytes, 104 bytes, 0)
+e623a9510c colour: SetDIBitsToDevice(CreateCompatibleDC#1, 0, 0, 16, 8, 0, 0, 0, 8, 64 bytes, 104 bytes, 0)
+f6fb87df0d colour: SetDIBitsToDevice(CreateCompatibleDC#1, 0, 0, 16, 8, 0, 0, 0, 8, 64 bytes, 60 bytes, 0)
+658976ddbc colour: SetDIBitsToDevice(CreateCompatibleDC#1, 2, 1, 16, 8, 0, 0, 0, 8, 32 bytes, 48 bytes, 0)
+444a3f6a0b colour: SetDIBitsToDevice(CreateCompatibleDC#1, 3, 2, 10, 5, 2, 1, 0, 8, 64 bytes, 104 bytes, 0)
+81e0fd31c6 colour: SetDIBitsToDevice(CreateCompatibleDC#1, 3, 2, 16, 8, 0, 0, 2, 3, 64 bytes, 104 bytes, 0)
+c3d4e8badf controls: EnableScrollBar(CreateWindow#1153, 2, 3)
+5fb1c87883 controls: GetWindowText(CreateWindow#1041, out20, 20)
+cc6350e543 controls: GetWindowText(CreateWindow#1041, out20, 20)
+74efc7d797 controls: SendMessage(CreateWindow#1041, 0x407, 0, 0l)
+c5c01aa550 controls: SendMessage(CreateWindow#1041, 0x407, 0, 0l)
+1aad0e7caa controls: SendMessage(CreateWindow#1041, 256, 40, 0l)
+660246a64c controls: SendMessage(CreateWindow#1097, 256, 40, 0l)
+d2aa01dabc controls: SendMessage(CreateWindow#395, 0x420, 0, 0l)
+e9316b99db controls: SendMessage(CreateWindow#484, 0x420, 0, 0l)
+50930518aa controls: SendMessage(CreateWindow#484, 513, 1, 0x140014l)
+a239c7df7a controls: SendMessage(CreateWindow#751, 0x420, 0, 0l)
+9a48fd4a11 controls: SendMessage(CreateWindow#840, 0x420, 0, 0l)
+3ba2c65032 controls: SendMessage(CreateWindow#929, 256, 40, 0l)
+4207dc31f6 controls: SendMessage(CreateWindow#985, 0x407, 0, 0l)
+ab926e2d80 controls: SendMessage(CreateWindow#985, 0x407, 0, 0l)
+a730cc7652 controls: SendMessage(CreateWindow#985, 256, 40, 0l)
+97088f3ebb controls: click
+6e365d678c controls: gone
+acc4247324 controls: key
+068e3cf4c2 draw: Arc(CreateCompatibleDC#1, 3, 3, 40, 25, 40, 10, 3, 10)
+1332186cc8 draw: Arc(CreateCompatibleDC#1, 3, 3, 40, 25, 40, 10, 3, 10)
+a3b3d3b75e draw: Chord(CreateCompatibleDC#1, 3, 3, 40, 25, 40, 14, 5, 25)
+41015e4164 draw: Ellipse(CreateCompatibleDC#1, 0, 0, 48, 32)
+4e745c1dbb draw: Ellipse(CreateCompatibleDC#1, 10, 10, 11, 11)
+988e106051 draw: Ellipse(CreateCompatibleDC#1, 10, 10, 11, 11)
+b2d3144a0a draw: Ellipse(CreateCompatibleDC#1, 10, 10, 11, 11)
+ed606e2628 draw: Ellipse(CreateCompatibleDC#1, 10, 10, 11, 11)
+a471c856f6 draw: Ellipse(CreateCompatibleDC#1, 10, 10, 12, 12)
+f4c7b7aa30 draw: Ellipse(CreateCompatibleDC#1, 3, 3, 40, 25)
+4c0e528b8e draw: Ellipse(CreateCompatibleDC#1, 40, 25, 3, 3)
+a4d6712c9e draw: Ellipse(CreateCompatibleDC#1, 5, 5, 30, 6)
+a68085bd19 draw: Ellipse(CreateCompatibleDC#1, 5, 5, 30, 6)
+a7a4e1d172 draw: Ellipse(CreateCompatibleDC#1, 5, 5, 30, 6)
+ebf83d29dc draw: Ellipse(CreateCompatibleDC#1, 5, 5, 30, 6)
+0c7f573b67 draw: GetBitmapBits(CreateBitmap#2, 192l, out192) Arc
+373e919505 draw: GetBitmapBits(CreateBitmap#2, 192l, out192) Arc
+62a6609f67 draw: Pie(CreateCompatibleDC#1, 3, 3, 40, 25, 40, 14, 20, 3)
+cf5ff257aa draw: PolyPolygon(CreateCompatibleDC#1, 32 bytes, 4 bytes, 2)
+34f70afeaa draw: Polygon(CreateCompatibleDC#1, 12 bytes, 3)
+54c2ba0c57 draw: Polygon(CreateCompatibleDC#1, 20 bytes, 5)
+ba9ba36d84 draw: Polygon(CreateCompatibleDC#1, 20 bytes, 5)
+3469c6e196 draw: RoundRect(CreateCompatibleDC#1, 3, 3, 40, 25, 10, 8)
+0e68e72274 draw: RoundRect(CreateCompatibleDC#1, 3, 3, 40, 25, 60, 60)
+35beb6a072 draw: UnrealizeObject(CreatePatternBrush#582)
+fab2236724 gdi: CombineRgn(CreateRectRgn#386, CreateRectRgn#384, CreateRectRgn#385, 6)
+bb168496bf gdi: GetBitmapBits(CreateBitmap#348, 100l, out100)
+215aaa22ad gdi: GetBitmapBits(CreateBitmap#348, 4l, out4)
+30b052f8d2 gdi: GetDeviceCaps(GetDC#0, 100) 100
+7458f00a17 gdi: GetDeviceCaps(GetDC#0, 22) 22
+d59f9a0b5f gdi: GetDeviceCaps(GetDC#0, 24) 24
+3ee0d10913 gdi: GetDeviceCaps(GetDC#0, 26) 26
+f1226b08f3 gdi: GetDeviceCaps(GetDC#0, 28) 28
+4442edc972 gdi: GetDeviceCaps(GetDC#0, 30) 30
+c87c0b0f79 gdi: GetDeviceCaps(GetDC#0, 32) 32
+018d9c142a gdi: GetDeviceCaps(GetDC#0, 38) 38
+1d6b7113f2 gdi: GetDeviceCaps(GetDC#0, 46) 46
+74dc3c0dd4 gdi: GetDeviceCaps(GetDC#0, 48) 48
+f96704c0ea gdi: GetDeviceCaps(GetDC#0, 50) 50
+023e47f815 gdi: GetDeviceCaps(GetDC#0, 52) 52
+5c1da2c10c gdi: GetDeviceCaps(GetDC#0, 54) 54
+94eec0e193 gdi: GetDeviceCaps(GetDC#0, 56) 56
+78ba73da91 gdi: GetDeviceCaps(GetDC#0, 58) 58
+aa3cb04b18 gdi: GetDeviceCaps(GetDC#0, 60) 60
+8cb717919e gdi: GetDeviceCaps(GetDC#0, 62) 62
+fbb6294e1b gdi: GetDeviceCaps(GetDC#0, 64) 64
+d864fc3915 gdi: GetDeviceCaps(GetDC#0, 66) 66
+34e5f4ceec gdi: GetDeviceCaps(GetDC#0, 68) 68
+767f292b5f gdi: GetDeviceCaps(GetDC#0, 70) 70
+8b1ee12a03 gdi: GetDeviceCaps(GetDC#0, 72) 72
+7f04302f03 gdi: GetDeviceCaps(GetDC#0, 74) 74
+76a5134ac7 gdi: GetDeviceCaps(GetDC#0, 76) 76
+3a4967425c gdi: GetDeviceCaps(GetDC#0, 78) 78
+a401aeb3ac gdi: GetDeviceCaps(GetDC#0, 80) 80
+a29a723079 gdi: GetDeviceCaps(GetDC#0, 82) 82
+724cbae75d gdi: GetDeviceCaps(GetDC#0, 84) 84
+b535333a1c gdi: GetDeviceCaps(GetDC#0, 86) 86
+c3683d568b gdi: GetDeviceCaps(GetDC#0, 92) 92
+22aa0cbe73 gdi: GetDeviceCaps(GetDC#0, 96) 96
+b31ad36877 gdi: GetPaletteEntries(CreatePalette#365, 0, 6, out24)
+433b85db5c gdi: GetRgnBox(CreateRectRgn#386, out8)
+9658af3425 gdi: GetStockObject(9)
+5df978f087 gdi: GetStockObject(9) 9
+1c13f7e6c9 gdi: PtInRegion(CreateRectRgn#386, 35, 25)
+58d91232d0 gdi: PtInRegion(CreateRectRgn#386, 49, 39)
+9d6af4ad7f gdi: RestoreDC(CreateCompatibleDC#1, -1)
+4fb65ba437 kernel: LocalReAlloc(LocalAlloc#143, 50, 2)
+70de59ca3b kernel: OpenFile("C:\T1.TMP", out136, 0x4000)
+d49586166c kernel: OpenFile("C:\T1.TMP", out136, 0x4000)
+5264ceb4e9 kernel: OpenFile("C:\T1.TMP", out136, 512)
+ead008c50b kernel: OpenFile("nofile.xyz", out136, 256)
+fcb51a6df0 menus: GetMenuState(GetSystemMenu#196, 0, 0x400)
+15a632d665 menus: GetMenuState(GetSystemMenu#242, 0, 0x400)
+54cdadda37 rects: AdjustWindowRectEx(io, 0xcf0000l, 0, 1l)
+35a3c1bc8f rects: SubtractRect(out8, 8 bytes, 8 bytes)
+41e502e385 rects: SubtractRect(out8, 8 bytes, 8 bytes)
+448d4ae2ea rects: SubtractRect(out8, 8 bytes, 8 bytes)
+44ebe33a9c rects: SubtractRect(out8, 8 bytes, 8 bytes)
+45cca1ed4d rects: SubtractRect(out8, 8 bytes, 8 bytes)
+51e57e3ebd rects: SubtractRect(out8, 8 bytes, 8 bytes)
+5543667858 rects: SubtractRect(out8, 8 bytes, 8 bytes)
+7afb3b701e rects: SubtractRect(out8, 8 bytes, 8 bytes)
+33ec6f941c shapes: StretchBlt(CreateCompatibleDC#1, 0, 0, 15, 15, CreateCompatibleDC#858, 0, 0, 16, 16, 0xcc0020l)
+bdedefb750 shapes: StretchBlt(CreateCompatibleDC#1, 0, 0, 15, 15, CreateCompatibleDC#858, 0, 0, 16, 16, 0xcc0020l)
+f48ed0e5ab shapes: StretchBlt(CreateCompatibleDC#1, 0, 0, 15, 15, CreateCompatibleDC#858, 0, 0, 16, 16, 0xcc0020l)
+a6c518fe42 sizes: GetClientRect(CreateWindow#32, out8)
+458c714596 sizes: GetClientRect(CreateWindow#61, out8)
+2b5e34a4c5 text: DrawText(CreateCompatibleDC#1, "One two three four five six &seven eigh", -1, io, 0x410) flags 410
+b6e03fcc18 text: DrawText(CreateCompatibleDC#1, "One two three four five six &seven eigh", -1, io, 0x410) flags 410
+180e588741 text: DrawText(CreateCompatibleDC#1, "One two three four five six &seven eigh", -1, io, 0x440) flags 440
+2316a04733 text: DrawText(CreateCompatibleDC#1, "One two three four five six &seven eigh", -1, io, 0x450) flags 450
+54393a7d6b text: DrawText(CreateCompatibleDC#1, "One two three four five six &seven eigh", -1, io, 0x450) flags 450
+ffdb46758f text: GetBitmapBits(CreateBitmap#662, 240l, out240) bold italic
+4db9dac6b4 text: GetCharABCWidths(CreateCompatibleDC#1, 65, 70, out36)
+85e506c816 text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) MS Serif 24
+09bb399bec text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) Symbol 24
+c603b39fee text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) Tms Rmn 24
+e9ee7f4abf text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) stock 14
+83a436940b text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) {'h': 16, 'cs': 255}
+adbad3fb5a text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) {'h': 20, 'it': 1, 'face': 'Times New Roman'}
+f34411d702 text: GetCharWidth(CreateCompatibleDC#1, 32, 126, out190) {'h': 20, 'w': 20, 'face': 'Arial'}
+cbe43a66c1 text: GetOutlineTextMetrics(CreateCompatibleDC#1, 200, out200)
+126045ec12 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) MS Serif 24
+4dbf5b3a55 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) Symbol 24
+c9e97cb45a text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) Tms Rmn 24
+c794b9acf8 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) stock 14
+9f47ead4e1 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) {'h': 16, 'cs': 255}
+e54f870307 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) {'h': 20, 'it': 1, 'face': 'Times New Roman'}
+8ae32b14f2 text: GetTextExtent(CreateCompatibleDC#1, "The quick brown fox", 19) {'h': 20, 'w': 20, 'face': 'Arial'}
+07a66333f1 text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) MS Serif 24
+7ff22849a2 text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) Symbol 24
+5cfbbee01b text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) Tms Rmn 24
+e8a658ef43 text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) stock 14
+c2104eaada text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) {'h': 16, 'cs': 255}
+983977adc9 text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) {'h': 20, 'it': 1, 'face': 'Times New Roman'}
+1198f99b2d text: GetTextExtentPoint(CreateCompatibleDC#1, "WAVE iii", 8, out4) {'h': 20, 'w': 20, 'face': 'Arial'}
+5f50b7ee21 text: GetTextFace(CreateCompatibleDC#1, 40, out40) stock 14
+b25789d926 text: GetTextFace(CreateCompatibleDC#1, 40, out40) stock 14
+7eeb6873a3 text: GetTextFace(CreateCompatibleDC#1, 40, out40) {'h': 16, 'cs': 255}
+a706bb03f3 text: GetTextFace(CreateCompatibleDC#1, 40, out40) {'h': 16, 'cs': 255}
+a6ed519e7a text: GetTextMetrics(CreateCompatibleDC#1, out31) MS Serif 24
+42d0fcb35e text: GetTextMetrics(CreateCompatibleDC#1, out31) Tms Rmn 24
+d573654158 text: GetTextMetrics(CreateCompatibleDC#1, out31) stock 14
+e16778b635 text: GetTextMetrics(CreateCompatibleDC#1, out31) {'h': -100, 'face': 'MS Sans Serif'}
+a7e4f83eba text: GetTextMetrics(CreateCompatibleDC#1, out31) {'h': 16, 'cs': 255}
+9a34117600 text: GetTextMetrics(CreateCompatibleDC#1, out31) {'h': 20, 'w': 20, 'face': 'Arial'}
+83a0cdaa46 windows: DefWindowProc(CreateWindow#10, 132, 0, 0l) message 84
+fe1d189c31 windows: DefWindowProc(CreateWindow#10, 32, 0, 0l) message 20
+5c15142b1b windows: DefWindowProc(CreateWindow#10, 33, 0, 1l) message 21
+795c2a6ea7 windows: GetClassInfo(0, "BUTTON", out26)
+083e116ac1 windows: GetWindowPlacement(CreateWindow#10, io)
+96fc3c60ba windows: GetWindowPlacement(CreateWindow#10, io)
+7ce476d6d4 windows: SendMessage(CreateWindow#10, 132, 0, 0x2bc03e8l) hit test
+f96cdfbc7c windows: activate
+57e6bdcbfb windows: child
+5b4efa53e8 windows: close by command
+4305b4c28f windows: destroy
+1d54921e0e windows: enum
+ed48cae3e3 windows: focus
+b72f74b27b windows: frame
+508f5a05a4 windows: hide child
+91b6536f9a windows: maximise
+e1ad5a91f1 windows: minimise
+5ab46d9f17 windows: move+size
+b16f2b8a0d windows: owned, visible
+3ff05ffc79 windows: posted
+07293a6aa8 windows: pump
+349ae0b33f windows: pump
+4fc9620e18 windows: pump
+50b3e3db0a windows: pump
+5285561303 windows: pump
+57c3f1bfc8 windows: pump
+76e186ed04 windows: pump
+9954930045 windows: pump
+ae55e56350 windows: pump
+d8089768fa windows: pump
+e72be017e7 windows: reparent
+5067d85421 windows: restore
+5a5c63bb7c windows: restore
+67f99277ee windows: scroll
+918e6172d4 windows: scroll hidden
+210cb9be7b windows: setpos
+5b62542ca7 windows: show
+762aeae52c windows: show child
+d03da3c2df windows: to top
+eeb2c66e30 windows: update

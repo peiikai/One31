@@ -1,0 +1,246 @@
+# W31DISP.CPL: "Display" in the Control Panel. Lets the user choose the screen size and the number of
+# colours, writes them to SYSTEM.INI and offers to restart Windows. INT 2Fh AX=3133h is the host's service:
+#   BX=0  CX=3133h if there, AX = number of sizes, DX = chosen size, SI = 1 for millions of colours
+#   BX=1  text of size CX to ES:DI        BX=2  choose size CX, colours DX: AX = 1 if that is a change,
+#         ES:DI = "1024x768", ES:DI+16 = "millions" or "256" for SYSTEM.INI
+.code16
+.intel_syntax noprefix
+.macro FRET n
+    .byte 0xca
+    .word \n
+.endm
+.macro API mod, ord             # far call of a Windows function, filled in by the loader
+    .byte 0x9a
+imp_\mod\()_\ord\()_\@:
+    .word 0xffff, 0
+.endm
+.macro PUSHS label              # far pointer to a text in this segment
+    push cs
+    push offset \label
+.endm
+.globl CPLAPPLET, DLGPROC, ASKPROC, WEP
+WEP:
+    mov ax, 1
+    FRET 2
+
+# LONG CPlApplet(HWND [bp+16], msg [bp+14], LONG [bp+10], LONG [bp+6])
+CPLAPPLET:
+    push bp
+    mov bp, sp
+    sub sp, 2
+    push si
+    push di
+    push ds
+    mov ax, [bp+14]
+    cmp ax, 1                   # CPL_INIT: only with our host
+    je 1f
+    cmp ax, 2                   # CPL_GETCOUNT
+    je 2f
+    cmp ax, 8                   # CPL_NEWINQUIRE
+    je 8f
+    cmp ax, 5                   # CPL_DBLCLK
+    je 5f
+0:  xor ax, ax
+9:  cwd
+    pop ds
+    pop di
+    pop si
+    mov sp, bp
+    pop bp
+    FRET 12
+1:  xor bx, bx
+    xor cx, cx
+    mov ax, 0x3133
+    int 0x2f
+    cmp cx, 0x3133
+    jne 0b
+2:  mov ax, 1
+    jmp 9b
+8:  call module                 # fill NEWCPLINFO at [bp+6]
+    push ax
+    push 0
+    push 1
+    API USER, 174               # LoadIcon
+    les di, [bp+6]
+    cld
+    push ax
+    mov ax, 242
+    stosw
+    xor ax, ax
+    mov cx, 7                   # size high word, flags, help context, data
+    rep stosw
+    pop ax
+    stosw
+    push cs
+    pop ds
+    mov si, offset name
+    mov cx, 112                 # name 32, info 64, help file 128
+    rep movsw
+    jmp 0b
+5:  call module
+    mov [bp-2], ax
+    push ax
+    push 0
+    push 1
+    push [bp+16]
+    PUSHS DLGPROC
+    API USER, 87                # DialogBox
+    cmp ax, 2                   # saved, and different from before
+    jne 0b
+    push [bp-2]
+    push 0
+    push 2
+    push [bp+16]
+    PUSHS ASKPROC
+    API USER, 87
+    cmp ax, 1
+    jne 0b
+    push 0
+    push 0x42                   # EW_RESTARTWINDOWS
+    push 0
+    API USER, 7                 # ExitWindows
+    jmp 0b
+module:                         # AX = our module handle
+    PUSHS modname
+    API KERNEL, 47
+    ret
+
+# BOOL dialog(HWND [bp+14], msg [bp+12], WORD [bp+10], LONG [bp+6])
+DLGPROC:
+    push bp
+    mov bp, sp
+    sub sp, 80                  # [bp-80] text, [bp-64] second text
+    push si
+    push di
+    mov ax, [bp+12]
+    cmp ax, 0x110
+    je init
+    cmp ax, 0x111
+    je command
+no: xor ax, ax
+out:
+    pop di
+    pop si
+    mov sp, bp
+    pop bp
+    FRET 10
+init:
+    xor di, di                  # DI = size number
+1:  xor bx, bx
+    mov ax, 0x3133
+    int 0x2f
+    cmp di, ax
+    jae 2f
+    mov cx, di
+    push di
+    push ss
+    pop es
+    lea di, [bp-80]
+    mov bx, 1
+    mov ax, 0x3133
+    int 0x2f
+    push [bp+14]                # SendDlgItemMessage(CB_ADDSTRING)
+    push 100
+    push 0x403
+    push 0
+    push ss
+    push di
+    API USER, 101
+    pop di
+    inc di
+    jmp 1b
+2:  add si, 101                 # the radio button of the colours
+    push si
+    push [bp+14]
+    push 100
+    push 0x40e                  # CB_SETCURSEL
+    push dx
+    push 0
+    push 0
+    API USER, 101
+    pop si
+    push [bp+14]
+    push 101
+    push 102
+    push si
+    API USER, 96                # CheckRadioButton
+yes:
+    mov ax, 1
+    jmp out
+command:
+    mov ax, [bp+10]
+    cmp ax, 2
+    je cancel
+    cmp ax, 1
+    jne no
+    push [bp+14]
+    push 102
+    API USER, 98                # IsDlgButtonChecked
+    push ax
+    push [bp+14]
+    push 100
+    push 0x407                  # CB_GETCURSEL
+    push 0
+    push 0
+    push 0
+    API USER, 101
+    mov cx, ax
+    pop dx
+    push ss
+    pop es
+    lea di, [bp-80]
+    mov bx, 2
+    mov ax, 0x3133
+    int 0x2f
+    or ax, ax
+    jz cancel
+    PUSHS section
+    PUSHS keysize
+    push ss
+    lea ax, [bp-80]
+    push ax
+    PUSHS inifile
+    API KERNEL, 129             # WritePrivateProfileString
+    PUSHS section
+    PUSHS keycol
+    push ss
+    lea ax, [bp-64]
+    push ax
+    PUSHS inifile
+    API KERNEL, 129
+    mov ax, 2
+    jmp end
+cancel:
+    xor ax, ax
+end:
+    push [bp+14]
+    push ax
+    API USER, 88                # EndDialog
+    jmp yes
+
+ASKPROC:                        # Restart Now is 1, Later is 2
+    push bp
+    mov bp, sp
+    push si
+    push di
+    mov ax, [bp+12]
+    cmp ax, 0x110
+    je yes
+    cmp ax, 0x111
+    jne no
+    mov ax, [bp+10]
+    cmp ax, 1
+    je end
+    cmp ax, 2
+    je end
+    jmp no
+
+modname: .asciz "W31CPL"
+section: .asciz "one31"
+keysize: .asciz "screen"
+keycol:  .asciz "colors"
+inifile: .asciz "SYSTEM.INI"
+name:    .ascii "Display"
+    .fill 25, 1, 0
+info:    .ascii "Changes the screen size and the number of colors"
+    .fill 144, 1, 0
