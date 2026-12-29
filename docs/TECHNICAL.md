@@ -43,6 +43,12 @@ Tests, all on copies of `DRIVE`: `tools/sweep.sh` (starts and closes every bundl
 | `src/drv/display.cpl.s`, `tools/cplres.py` | the Display item of the Control Panel: code, icon and dialogs; its settings service is INT 2Fh AX=3133h in `host.cpp` |
 | `src/vga.h` | 640x480x16 VGA for Windows' own VGA.DRV, kept as the reference for `tools/compare.sh` |
 
+## WinG on wide screens
+
+With millions of colours WinG can turn a picture into 24 bits in a buffer of its own. It works out the length of a line with 16 bits, so pictures wider than 2730 pixels
+got a buffer that was too small, and SimCity 2000 stopped with a General Protection Fault in WING.DLL. Whether WinG draws this way depends on its own speed test, which it repeats for each
+new driver (`[WinG]` in `WIN.INI`). `wingFix` in `src/host.cpp` corrects the calculation in memory while Windows loads the library. A buffer over 16 MB is refused by the kernel, and WinG then draws without one.
+
 ## Blocks over 16 MB
 
 The original kernel gives out blocks of up to 16 MB minus 64 KB, and One31 leaves that as it is. A 5120x1440 wallpaper in 24 bit colour needs

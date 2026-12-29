@@ -87,6 +87,11 @@ static void midiFile(const string &name); static bool host(const string &dos, st
         if (!hit) { h += "/" + t; ok = false; } t.clear(); }
     out = h; return ok; }
 struct File { int fd = -1; int refs = 1; string name; bool con = false; };
+// WinG works out the length of a line (width times 24 bits) with 16 bits. Above 2730 pixels its buffer is then too small and it writes past the end.
+// The same steps with all 32 bits, put in place while Windows loads the code; the file stays as it is. No memory for the buffer: WinG draws another way by itself.
+static void wingFix(const string &name, u8 *p, size_t n) {
+    static const u8 was[] = {0xf7, 0xee, 5, 0x1f, 0, 0x24, 0xe0, 0x99, 0x83, 0xe2, 7, 3, 0xc2, 0xc1, 0xf8, 3, 0x99}, now[] = {0xf7, 0xee, 5, 0x1f, 0, 0x83, 0xd2, 0, 0x24, 0xe0, 0x0f, 0xac, 0xd0, 3, 0x99, 0x90, 0x90}; static_assert(sizeof was == sizeof now);
+    if (name.size() < 8 || strcasecmp(name.c_str() + name.size() - 8, "WING.DLL")) return; for (u8 *e = p + n; (p = (u8 *)memmem(p, e - p, was, sizeof was)); p += sizeof was) memcpy(p, now, sizeof now); }
 static File *hnd[256];
 static int newH(File *f) { for (int i = 5; i < 255; i++) if (!hnd[i]) { hnd[i] = f; return i; } return -1; }
 static void dosErr(int e) { lastErr = e; c.w(AX) = e; cf(true); }
@@ -144,7 +149,7 @@ static void int21() {
     case 0x3c: openFile(cstr(dsdx()), 2, 2); break; case 0x5b: openFile(cstr(dsdx()), 2, 4); break; case 0x3d: midiFile(cstr(dsdx())); openFile(cstr(dsdx()), al, 1); break;
     case 0x6c: { string f = cstr(at(DS, c.w(SI))); int a = c.b(DX); bool ex = host(f, h); openFile(f, c.b(BX), ex ? (a & 2 ? 2 : a & 1 ? 1 : 4) : (a & 16 ? 4 : 1)); if (!(c.fl & CF)) c.w(CX) = ex ? (a & 2 ? 3 : 1) : 2; break; }
     case 0x3e: { File *f = H(); if (!f) return; if (!--f->refs) { if (f->fd >= 0) close(f->fd); delete f; } hnd[c.w(BX)] = nullptr; cf(false); break; }
-    case 0x3f: { File *f = H(); if (!f) return; if (f->con) { c.w(AX) = 0; return cf(false); } u32 n = c.w(CX), o = c.pm && c.s[DS].big ? c.r[DX] : c.w(DX); ssize_t k = n ? read(f->fd, c.lin(at(DS, o), n), n) : 0; if (k < 0) return dosErr(5); c.w(AX) = k; cf(false); break; }
+    case 0x3f: { File *f = H(); if (!f) return; if (f->con) { c.w(AX) = 0; return cf(false); } u32 n = c.w(CX), o = c.pm && c.s[DS].big ? c.r[DX] : c.w(DX); u8 *to = n ? c.lin(at(DS, o), n) : nullptr; ssize_t k = n ? read(f->fd, to, n) : 0; if (k < 0) return dosErr(5); if (k > 0) wingFix(f->name, to, k); c.w(AX) = k; cf(false); break; }
     case 0x40: { File *f = H(); if (!f) return; u32 n = c.w(CX); if (f->con) { if (c.w(BX) < 3) fwrite(c.lin(dsdx(), n), 1, n, stderr); c.w(AX) = n; return cf(false); } if (!n) { ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)); c.w(AX) = 0; return cf(false); } ssize_t k = write(f->fd, c.lin(dsdx(), n), n); if (k < 0) return dosErr(5); c.w(AX) = k; cf(false); break; }
     case 0x41: if (!host(cstr(dsdx()), h)) return dosErr(2); if (unlink(h.c_str())) return dosErr(5); cf(false); break;
     case 0x42: { File *f = H(); if (!f) return; if (f->con) { c.w(AX) = c.w(DX) = 0; return cf(false); } off_t p = lseek(f->fd, (s32)((u32)c.w(CX) << 16 | c.w(DX)), al == 0 ? SEEK_SET : al == 1 ? SEEK_CUR : SEEK_END); if (p < 0) return dosErr(25); c.w(AX) = p; c.w(DX) = p >> 16; cf(false); break; }
