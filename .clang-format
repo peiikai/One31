@@ -1,0 +1,25 @@
+# How src/ is laid out: xcrun clang-format -i src/*.cpp ...
+BasedOnStyle: LLVM
+ColumnLimit: 110
+IndentWidth: 4
+AccessModifierOffset: -4
+ObjCBlockIndentWidth: 4
+ObjCSpaceAfterProperty: false
+SortIncludes: Never
+ReflowComments: false
+SpacesBeforeTrailingComments: 1
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Inline
+AlignTrailingComments: false
+SeparateDefinitionBlocks: Always
+KeepEmptyLinesAtTheStartOfBlocks: false
+AlwaysBreakTemplateDeclarations: No
+IndentCaseLabels: false
+AlignAfterOpenBracket: DontAlign
+ContinuationIndentWidth: 4
+Cpp11BracedListStyle: true
+BreakStringLiterals: false

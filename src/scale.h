@@ -7,7 +7,14 @@
 @property(readonly) id<MTLDevice> device;
 @property(readonly) id<MTLCommandQueue> queue;
 - (id<MTLTexture>)textureOf:(IOSurfaceRef)s;
-- (void)draw:(id<MTLTexture>)picture to:(id<MTLTexture>)target commands:(id<MTLCommandBuffer>)c; // in the middle, with black around it
+- (void)draw:(id<MTLTexture>)picture
+          to:(id<MTLTexture>)target
+    commands:(id<MTLCommandBuffer>)c; // in the middle, with black around it
 - (CGImageRef)copyImage:(id<MTLTexture>)picture width:(int)w height:(int)h; // for tests
 @end
-struct Fit { int x, y, w, h; }; Fit fitIn(int sw, int sh, int w, int h); // the largest picture with the same proportions, in whole Mac pixels
+
+struct Fit {
+    int x, y, w, h;
+};
+
+Fit fitIn(int sw, int sh, int w, int h); // the largest picture with the same proportions, in whole Mac pixels
