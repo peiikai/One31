@@ -3,6 +3,8 @@
 A technical demo that runs Windows 3.1 and 3.11 on a Mac with Apple silicon, without an emulated PC and without DOS. You bring your own setup disks;
 One31 contains nothing of Microsoft's.
 
+Inspired by [neo98](https://github.com/horvath456/neo98), which runs Windows 98 programs and games on Apple silicon Macs and Linux.
+
 ## How it works
 
 Windows 3.1 is less tied to the PC than it looks. Above its drivers it is a set of 16-bit protected mode libraries, KERNEL, USER and GDI,
