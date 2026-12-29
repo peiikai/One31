@@ -24,6 +24,7 @@ $(APP)/Contents/MacOS/One31: build/one31 build/one31core $(DRV) src/Info.plist b
 	rm -rf $(APP) && mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/drivers
 	cp src/Info.plist $(APP)/Contents/ && cp build/One31.icns $(APP)/Contents/Resources/ && cp $(DRV) $(APP)/Contents/Resources/drivers/
 	cp build/one31 $@ && cp build/one31core $(APP)/Contents/MacOS/One31Core
+	strip -S $@ $(APP)/Contents/MacOS/One31Core # without the paths of the folder it was built in
 	codesign -s - -f $(APP)/Contents/MacOS/One31Core && codesign -s - -f $(APP)
 drivers: $(DRV)
 MK = @mkdir -p $(D) && python3 tools/mkdrv.py
