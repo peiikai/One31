@@ -1795,6 +1795,8 @@ static Wnd *makeDialog(Module *m, const u8 *p, Wnd *owner, FP proc, u32 param, u
             // Select the text of an edit, move the thick border to a button.
             if (code(first) & 8) sendMsg(first, WM_USER + 1, 0, 0x7fff0000);
             if (code(first) & 0x10) setDef(d, first);
+            // Even while the dialog is hidden: Microsoft's setup programs show it later without activating it.
+            setFocus(first);
         }
     } else if (focus && isDesc(focus, d))
         dlgs[hd].saved = focus->h;

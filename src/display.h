@@ -158,10 +158,11 @@ struct Surf {
             return;
         }
         // WinG passes the later pieces of a bitmap with the whole height. Pieces past the end matter only
-        // when used, so they are only marked here (Gone) and row() complains.
+        // when used, so they are only marked here (Gone) and row() complains. What follows may also belong to
+        // somebody else and not be in memory. Asking Windows to load that ends the program.
         for (int y = 0; y < std::max(h, 1); y += per ? per : h) {
             u32 lo, hi;
-            bool gone = y && (!c.desc(sel, lo, hi) || !(hi & 0x1000));
+            bool gone = y && (!c.desc(sel, lo, hi) || (hi & 0x9000) != 0x9000);
             seg.push_back(gone ? Gone | sel : selLin(sel));
             sel += inc;
             if (!h) break;
@@ -1496,6 +1497,10 @@ static void displayCall() {
             c.w(DX) = 0;
             return cf(false);
         }
+        // Windows loads it, or ends the program with "Not Present Fault in W31DISP.DRV". Rare enough for the log.
+        u32 lo = 0, hi = 0;
+        c.desc(n.sel, lo, hi);
+        lg("display %d: selector %04x is not in memory, descriptor %08x %08x", f, n.sel, hi, lo);
         c.w(DX) = n.sel;
         return cf(true);
     }

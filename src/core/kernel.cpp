@@ -476,9 +476,15 @@ static u32 lspace(LHeap &l, u32 n) {
     return a + n <= l.end ? a : 0;
 }
 
-// Takes n bytes, and makes the whole segment larger if the heap is full.
+// The space a block of n bytes takes, as in Windows: at least 8 bytes, in steps of 4. A movable one has 2 bytes
+// more, where Windows keeps its handle. LocalSize reports the space without those 2, never less than was asked
+// for: Excel cuts its texts to that size.
+static u32 lround(u32 n, bool movable) {
+    return (std::max(n + (movable ? 2 : 0), 8u) + 3) & ~3u;
+}
+
+// Takes n bytes, a multiple of 4, and makes the whole segment larger if the heap is full.
 static u32 lraw(u16 ds, LHeap &l, u32 n) {
-    n = (std::max(n, 4u) + 3) & ~3u;
     u32 a = lspace(l, n);
     if (!a) {
         u32 top = l.start;
@@ -508,7 +514,7 @@ u16 lalloc(u16 ds, u16 flags, u32 size) {
     // Fixed: the handle is the address.
     if (!(flags & 2)) {
         if (!size) return 0;
-        u32 a = lraw(ds, l, size);
+        u32 a = lraw(ds, l, lround(size, false));
         if (a) memset(gp(mk(ds, a), std::max(size, 1u)), 0, std::max(size, 1u));
         return a;
     }
@@ -522,7 +528,7 @@ u16 lalloc(u16 ds, u16 flags, u32 size) {
     }
     u32 a = 0;
     if (size) {
-        a = lraw(ds, l, size);
+        a = lraw(ds, l, lround(size, true));
         if (!a) return 0;
         memset(gp(mk(ds, a), size), 0, size);
     }
@@ -595,7 +601,9 @@ u16 lrealloc(u16 ds, u16 h, u32 size, u16 flags) {
         return h;
     }
     if (a && b == l.b.end()) return 0;
-    u32 n = (std::max(size, 4u) + 3) & ~3u, old = a ? b->second.size : 0;
+    u32 n = lround(size, isH(h)), old = a ? b->second.size : 0;
+    // Windows makes a block smaller only if at least 20 bytes become free.
+    if (n < old && old - n < 20) return h;
     // Stay in place if the gap behind the block allows it.
     if (a) {
         auto nx = std::next(b);
@@ -3240,13 +3248,16 @@ API(KERNEL, DeletePathname, "p") {
 }
 
 // "C:\TEMP\~ABC1234.TMP": three letters of the program and a number. With number 0 a free one is chosen from
-// the clock and the file is created, else only the name is made.
+// the clock and the file is created, else only the name is made. The low byte of the first argument is a drive
+// letter. With 80h added to it the name is "C:~ABC1234.TMP", without a folder: a file in the current one.
+// Microsoft's setup programs need this, they put their own folder in front of what follows the colon.
 API(KERNEL, GetTempFileName, "wpwp") {
     char b[80];
-    string pre = HI(a[1]) ? upper(gstr(a[1], 3)) : "";
+    string pre = HI(a[1]) ? gstr(a[1], 3) : "", dir = "C:\\TEMP\\";
+    if (a[0] & 0x80) dir = string(1, toupper(a[0] & 0x7f)) + ":";
     u16 n = a[2] ? a[2] : (msNow() & 0x7fff) | 1;
     for (;; n++) {
-        snprintf(b, 80, "C:\\TEMP\\~%s%04X.TMP", pre.c_str(), n);
+        snprintf(b, 80, "%s~%s%04X.TMP", dir.c_str(), pre.c_str(), n);
         if (a[2] || !exists(b)) break;
     }
     if (!a[2]) {

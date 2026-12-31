@@ -1937,6 +1937,20 @@ API(GDI, GetBitmapDimension, "w") {
     return o ? PT(o->dimX, o->dimY) : 0;
 }
 
+// The later variants store the size through a pointer and return whether the bitmap exists.
+API(GDI, SetBitmapDimensionEx, "wwwp") {
+    if (!obj(a[0], OBitmap)) return 0;
+    u32 r = GDI_SetBitmapDimension(a);
+    if (HI(a[3])) w32(a[3], r);
+    return 1;
+}
+
+API(GDI, GetBitmapDimensionEx, "wp") {
+    if (!obj(a[0], OBitmap)) return 0;
+    w32(a[1], GDI_GetBitmapDimension(a));
+    return 1;
+}
+
 // Arguments: DC, header, flags, dots, header with colors, usage. Flag 4 (CBM_INIT) fills the bitmap from the
 // dots, without it only the size and the depth count.
 API(GDI, CreateDIBitmap, "wplppw") {
@@ -2391,9 +2405,12 @@ API(GDI, LineDDA, "wwwwpp") {
 SETGET(SetBkMode, GetBkMode, bkmode)
 
 SETGET(SetROP2, GetROP2, rop2)
-SETGET(SetPolyFillMode, GetPolyFillMode, poly) SETGET(SetStretchBltMode, GetStretchBltMode, stretch)
-    SETGET(SetTextAlign, GetTextAlign, align) SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra)
-        API(GDI, SetTextColor, "wl") {
+
+SETGET(SetPolyFillMode, GetPolyFillMode, poly)
+
+SETGET(SetStretchBltMode, GetStretchBltMode, stretch)
+SETGET(SetTextAlign, GetTextAlign, align) SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra)
+    API(GDI, SetTextColor, "wl") {
     D(0);
     u32 o = d->text;
     d->text = a[1];
@@ -3053,6 +3070,11 @@ API(GDI, GetAspectRatioFilter, "w") {
     return 0;
 }
 
+API(GDI, GetAspectRatioFilterEx, "wp") {
+    w32(a[1], 0);
+    return 1;
+}
+
 // Triples of words: first character, second one, distance. Without a buffer the number of pairs.
 API(GDI, GetKerningPairs, "wwp") {
     D(0);
@@ -3486,11 +3508,21 @@ DC *rawDc(u16 h) {
 EX(MoveTo, "wwwp", 3)
 
 EX(SetWindowOrg, "wwwp", 3)
-EX(SetWindowExt, "wwwp", 3) EX(SetViewportOrg, "wwwp", 3) EX(SetViewportExt, "wwwp", 3)
-    EX(OffsetWindowOrg, "wwwp", 3) EX(OffsetViewportOrg, "wwwp", 3) EX(GetWindowOrg, "wp", 1)
-        EX(GetWindowExt, "wp", 1) EX(GetViewportOrg, "wp", 1) EX(GetViewportExt, "wp", 1)
-            EX(GetCurrentPosition, "wp", 1) EX(ScaleWindowExt, "wwwwwp", 5) EX(ScaleViewportExt, "wwwwwp", 5)
-                EX(GetBrushOrg, "wp", 1) API(GDI, SetObjectOwner, "ww") {
+EX(SetWindowExt, "wwwp", 3)
+EX(SetViewportOrg, "wwwp", 3)
+EX(SetViewportExt, "wwwp", 3)
+EX(OffsetWindowOrg, "wwwp", 3)
+EX(OffsetViewportOrg, "wwwp", 3)
+EX(GetWindowOrg, "wp", 1)
+EX(GetWindowExt, "wp", 1)
+EX(GetViewportOrg, "wp", 1)
+EX(GetViewportExt, "wp", 1)
+EX(GetCurrentPosition, "wp", 1)
+EX(ScaleWindowExt, "wwwwwp", 5)
+EX(ScaleViewportExt, "wwwwwp", 5)
+EX(GetBrushOrg, "wp", 1)
+
+API(GDI, SetObjectOwner, "ww") {
     return 1;
 }
 

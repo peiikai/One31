@@ -406,13 +406,51 @@ static void wingFix(const string &name, u8 *p, size_t n) {
         memcpy(p, now, sizeof now);
 }
 
-// DOS file handles. 0 to 4 are the standard devices, 255 is never given out.
-static File *hnd[256];
+// Open files, as DOS keeps them: one table for the whole machine, and for each program a table in its PSP that
+// turns its handles into numbers of the first one. 0 to 4 are the standard devices, 255 stands for nothing.
+// Windows changes to its own PSP for its own files, so they do not use up the 20 handles of a program: the C
+// library of many programs refuses a file with a higher handle.
+static File *files[256];
 
+// The number of handles of the current program, and its table. Both are in the PSP, the table as a segment.
+static u32 handleCount() {
+    return std::min<u32>(g16(pspLin + 0x32), 255);
+}
+
+static u8 *handles() {
+    return &c.mem[(g16(pspLin + 0x36) << 4) + g16(pspLin + 0x34)];
+}
+
+static File *fileOf(u32 h) {
+    if (h >= handleCount()) return nullptr;
+    u8 k = handles()[h];
+    return k == 255 ? nullptr : files[k];
+}
+
+// Handle h of the current program does not use its file any more. The last one closes it.
+static void dropH(u32 h) {
+    u8 &k = handles()[h];
+    if (File *f = k == 255 ? nullptr : files[k])
+        if (!--f->refs) {
+            if (f->fd >= 0) close(f->fd);
+            delete f;
+            files[k] = nullptr;
+        }
+    k = 255;
+}
+
+// A handle of the current program for f, the lowest that is free, or -1.
 static int newH(File *f) {
-    for (int i = 5; i < 255; i++)
-        if (!hnd[i]) {
-            hnd[i] = f;
+    int k = 0;
+    while (k < 255 && files[k] != f) k++;
+    if (k == 255) // not in the table yet
+        for (k = 5; k < 255 && files[k]; k++) {}
+    if (k == 255) return -1;
+    u8 *t = handles();
+    for (u32 i = 0; i < handleCount(); i++)
+        if (t[i] == 255) {
+            files[k] = f;
+            t[i] = k;
             return i;
         }
     return -1;
@@ -548,7 +586,12 @@ static void openFile(const string &name, int mode, int act) {
         File *f = new File;
         f->con = true;
         f->name = leaf;
-        c.w(AX) = newH(f);
+        int i = newH(f);
+        if (i < 0) {
+            delete f;
+            return dosErr(4);
+        }
+        c.w(AX) = i;
         return cf(false);
     }
     // Windows looks for the EMS driver and SmartDrive under these names. Neither is there.
@@ -596,18 +639,29 @@ static void int21() {
             ah == 0x3d || ah == 0x3c || ah == 0x4b || ah == 0x4e || ah == 0x43 ? cstr(dsdx()).c_str() : "");
     // The file for the handle in BX, or an error and null.
     auto H = [&]() -> File * {
-        u32 h = c.w(BX);
-        if (h > 255 || !hnd[h]) {
-            dosErr(6);
-            return nullptr;
-        }
-        return hnd[h];
+        File *f = fileOf(c.w(BX));
+        if (!f) dosErr(6);
+        return f;
     };
     time_t now = time(nullptr);
     tm m;
     localtime_r(&now, &m);
     string h, h2;
     switch (ah) {
+    // 00h: end the program. KRNL386 calls it for each program that ends and goes on after the call. DOS closes
+    // the program's files and goes back to the PSP of the parent. KRNL386 has put a selector there.
+    case 0x00: {
+        u16 up = g16(pspLin + 0x16);
+        u32 lo, hi;
+        lg("program ends, psp %04x, parent %04x", pspSel, up);
+        for (u32 i = 0; i < handleCount(); i++) dropH(i);
+        if (c.pm && (up & 4) && c.desc(up, lo, hi) && (hi & 0x8000)) {
+            pspSel = up;
+            pspLin = baseOf(up);
+        }
+        cf(false);
+        break;
+    }
     // 02h to 0Bh: the console. Output goes to the log, there is never a key.
     case 0x02: fputc(c.b(DX), stderr); break;
     case 0x06:
@@ -780,13 +834,8 @@ static void int21() {
     }
     // 3Eh: close.
     case 0x3e: {
-        File *f = H();
-        if (!f) return;
-        if (!--f->refs) {
-            if (f->fd >= 0) close(f->fd);
-            delete f;
-        }
-        hnd[c.w(BX)] = nullptr;
+        if (!H()) return;
+        dropH(c.w(BX));
         cf(false);
         break;
     }
@@ -887,22 +936,22 @@ static void int21() {
     case 0x45: {
         File *f = H();
         if (!f) return;
+        int i = newH(f);
+        if (i < 0) return dosErr(4);
         f->refs++;
-        c.w(AX) = newH(f);
+        c.w(AX) = i;
         cf(false);
         break;
     }
     case 0x46: {
         File *f = H();
         if (!f) return;
-        int t = c.w(CX);
-        if (t > 255) return dosErr(6);
-        if (hnd[t] && !--hnd[t]->refs) {
-            if (hnd[t]->fd >= 0) close(hnd[t]->fd);
-            delete hnd[t];
-        }
-        hnd[t] = f;
-        f->refs++;
+        u32 t = c.w(CX);
+        if (t >= handleCount()) return dosErr(6);
+        u8 k = handles()[c.w(BX)];
+        f->refs++; // first, the two may be the same
+        dropH(t);
+        handles()[t] = k;
         cf(false);
         break;
     }
@@ -952,6 +1001,7 @@ static void int21() {
         // The child gets a handle table of its own. With the parent's,
         // KRNL386 frees its own table each time a program ends.
         for (int i = 0; i < 20; i++) q[0x18 + i] = i < 5 ? i : 0xff;
+        for (int i = 0; i < 5; i++) files[i]->refs++;
         // PSP: 16h parent, 32h number of handles, 34h far pointer to the handle table (at 18h).
         p16(d + 0x16, pspLin >> 4);
         p16(d + 0x32, 20);
@@ -997,10 +1047,24 @@ static void int21() {
         c.b(3) = 4;
         c.b(5) = 1;
         break;
-    // 5Ch lock, 68h commit, 67h number of handles: accepted.
+    // 5Ch lock, 68h commit: accepted.
     case 0x5c:
     case 0x68: cf(false); break;
-    case 0x67: cf(false); break;
+    // 67h: number of handles. More than there are need a larger table, in conventional memory.
+    case 0x67: {
+        u32 n = std::min<u32>(c.w(BX), 255), o = handleCount();
+        if (n > o) {
+            u32 s = dosAlloc((n + 15) / 16);
+            if (!s) return dosErr(8);
+            memset(&c.mem[s << 4], 255, n);
+            memcpy(&c.mem[s << 4], handles(), o);
+            p16(pspLin + 0x32, n);
+            p16(pspLin + 0x34, 0);
+            p16(pspLin + 0x36, s);
+        }
+        cf(false);
+        break;
+    }
     // 60h: full path name. 66h: code page 437, the American one.
     case 0x60: {
         string f = full(cstr(at(DS, c.w(SI))));
@@ -2173,8 +2237,8 @@ int hostMain(int n, char **v, bool lv) {
     c.ldtLimit = 0xffff;
     // Handles 0 to 4: the standard devices of DOS.
     for (int i = 0; i < 5; i++) {
-        hnd[i] = new File;
-        hnd[i]->con = true;
+        files[i] = new File;
+        files[i]->con = true;
     }
     // The entry points: 0F FF and the number. The real mode vectors lead to them.
     for (u32 i = 0; i < 0x110; i++) {

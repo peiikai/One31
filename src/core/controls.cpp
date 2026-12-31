@@ -2218,7 +2218,8 @@ static int lbDir(Wnd *w, ListSt *s, int attr, const string &spec) {
                 if (stat((h + "/" + e->d_name).c_str(), &q)) continue;
                 if (S_ISDIR(q.st_mode)) {
                     // The root folder of a drive has no "..".
-                    if ((attr & 0x10) && !(n == ".." && dir.size() <= 3)) ds.push_back("[" + n + "]");
+                    if ((attr & 0x10) && match(n) && !(n == ".." && dir.size() <= 3))
+                        ds.push_back("[" + n + "]");
                 } else if (!(attr & 0x8000) && match(n))
                     fs.push_back(n);
             }
@@ -3333,8 +3334,9 @@ API(USER, DlgDirList, "wpwww") {
             sendMsg(c0, WM_USER + 5);
             Stack q(pat.size() + 1);
             pstr(q.p, pat);
-            sendMsg(c0, WM_USER + 14, a[4], q.p);
-            if (a[4] & 0x10 && !(a[4] & 0x8000)) {}
+            // Drives alone: no files, although the message itself would add them. Civilization II finds its CD
+            // this way and has room for 26 names.
+            sendMsg(c0, WM_USER + 14, a[4] == 0x4000 ? 0xc000 : a[4], q.p);
         }
         if (a[3] && c0->id == a[3]) {
             string t = dir.size() < 3 ? dir + "\\" : dir;

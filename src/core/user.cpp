@@ -4978,6 +4978,12 @@ API(USER, ExitWindows, "lw") {
     return 0;
 }
 
+// Would end Windows, run a DOS program and start Windows again. There is no DOS here, so it fails; setup
+// programs only use it to replace files that are in use.
+API(USER, ExitWindowsExec, "pp") {
+    return 0;
+}
+
 // 1 beep, 5 border, 10 key speed, 13 and 24 icon spacing, 14 and 16 screen saver, 22 key delay, 25 wrap icon
 // titles, 27 menus to the left, 31 font of icon titles, 35 fast Alt+Tab. Setting (the other numbers) has no
 // effect.
