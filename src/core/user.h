@@ -167,12 +167,35 @@ struct State {
     virtual ~State() {}
 };
 
+struct Wnd;
+
+// The owner of a window, kept as a handle where programs can see it: Windows has it 6 bytes into the data of a
+// window, at the offset that is the handle, in the segment that is the instance of the desktop. Civilization II's
+// encyclopedia changes it there. An owner that is gone reads as none.
+class Owner {
+    u16 h = 0;
+
+public:
+    static void init(); // makes the segment
+    void at(u16 hwnd); // for this window from now on, without an owner
+    operator Wnd *() const;
+
+    Wnd *operator->() const { return *this; }
+
+    Owner &operator=(Wnd *w);
+    Owner() = default;
+    Owner(const Owner &) = delete;
+
+    Owner &operator=(const Owner &w) { return *this = (Wnd *)w; }
+};
+
 // A window. All windows form a tree under `desk`; kids are in Z order, the topmost first.
 struct Wnd {
     // The handle. The desktop's is 100h.
     u16 h = 0;
     // parent is the desktop for every window that is not a child. owner: the window that a popup belongs to.
-    Wnd *parent = nullptr, *owner = nullptr;
+    Wnd *parent = nullptr;
+    Owner owner;
     vector<Wnd *> kids;
     Cls *cls = nullptr;
     u32 style = 0, ex = 0;

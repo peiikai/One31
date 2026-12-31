@@ -2409,8 +2409,9 @@ SETGET(SetROP2, GetROP2, rop2)
 SETGET(SetPolyFillMode, GetPolyFillMode, poly)
 
 SETGET(SetStretchBltMode, GetStretchBltMode, stretch)
-SETGET(SetTextAlign, GetTextAlign, align) SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra)
-    API(GDI, SetTextColor, "wl") {
+
+SETGET(SetTextAlign, GetTextAlign, align)
+SETGET(SetTextCharacterExtra, GetTextCharacterExtra, extra) API(GDI, SetTextColor, "wl") {
     D(0);
     u32 o = d->text;
     d->text = a[1];

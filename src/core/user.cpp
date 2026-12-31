@@ -95,6 +95,26 @@ Wnd *W(u16 h) {
     return it == wnds.end() ? nullptr : it->second;
 }
 
+static u16 userSeg;
+
+void Owner::init() {
+    userSeg = galloc(0x40, 0x10000, 0xffff);
+}
+
+void Owner::at(u16 hwnd) {
+    h = hwnd;
+    w16(mk(userSeg, h + 6), 0);
+}
+
+Owner::operator Wnd *() const {
+    return h ? W(r16(mk(userSeg, h + 6))) : nullptr;
+}
+
+Owner &Owner::operator=(Wnd *w) {
+    if (h) w16(mk(userSeg, h + 6), w ? w->h : 0);
+    return *this;
+}
+
 Wnd *topOf(Wnd *w) {
     while (w->parent && w->parent != desk) w = w->parent;
     return w;
@@ -1281,8 +1301,9 @@ Wnd *createWindow(const string &cn, const string &text, u32 style, u32 ex, int x
     }
     Wnd *w = new Wnd;
     do hwndNext += 4;
-    while (!hwndNext || wnds.count(hwndNext));
+    while (hwndNext < 0x400 || hwndNext > 0xfff0 || wnds.count(hwndNext));
     w->h = hwndNext;
+    w->owner.at(w->h);
     wnds[w->h] = w;
     w->cls = k;
     w->proc = k->proc;
@@ -2998,6 +3019,9 @@ void userInit() {
     nativeDef = thunkOf("USER", "DefWindowProc");
     desk = new Wnd;
     desk->h = 0x100;
+    Owner::init();
+    desk->owner.at(desk->h);
+    desk->inst = userSeg;
     desk->wr = desk->cr = {0, 0, scrW, scrH};
     desk->style = WsVisible;
     desk->task = cur;
@@ -3548,6 +3572,8 @@ API(USER, SetWindowText, "wp") {
 }
 
 API(USER, GetWindowText, "wpw") {
+    // Windows empties the buffer first, also when there is no such window.
+    if (a[1] && a.s(2) > 0) *(char *)gp(a[1], 1) = 0;
     WA(0);
     // Another program is not asked; we give the title.
     if (w->task != cur) {
